@@ -20,6 +20,7 @@ import { evaluateStrongDeath, getMarket } from "../src/utils/strong-death.js"
 import type { MarketBucket } from "../src/utils/strong-death.js"
 import { notifyInsight } from "../src/services/ai.js"
 import { fetchFearGreed, scoreFearGreed } from "../src/services/news.js"
+import { fetchNextEarnings, earningsLine, usEasternDate } from "../src/services/earnings.js"
 import type { SentimentResult } from "../src/services/news.js"
 import { deliver, maskRecipient } from "./notify.js"
 import type { ChartData } from "../src/engine/types.js"
@@ -274,13 +275,22 @@ export async function runScan(markets?: Market[]): Promise<ScanRunResult> {
                 sentiment = scoreFearGreed(fearGreed, signal)
               }
 
-              // Strong-death evaluation runs concurrently with the AI insight call
-              const [insight, strongDeath] = await Promise.all([
+              const market = getMarket(assetType, normalizedSymbol)
+
+              // Strong-death evaluation and the earnings lookup run concurrently
+              // with the AI insight call, so neither adds latency to the push.
+              const [insight, strongDeath, earnings] = await Promise.all([
                 notifyInsight(chartData, signal, fastPeriod, slowPeriod, sentiment),
                 signal === "death_cross"
-                  ? evaluateStrongDeath(normalizedSymbol, assetType, slowPeriod, getMarket(assetType, normalizedSymbol), crossBar.date)
+                  ? evaluateStrongDeath(normalizedSymbol, assetType, slowPeriod, market, crossBar.date)
+                  : Promise.resolve(null),
+                // fetchNextEarnings already never throws; the catch is here so a
+                // future change to it can never take the whole notification down.
+                market === "us"
+                  ? fetchNextEarnings(normalizedSymbol).catch(() => null)
                   : Promise.resolve(null),
               ])
+              const earnLine = earnings ? earningsLine(earnings, usEasternDate()) : null
               // 83% precision claim only for the backtested MA25/60 configuration
               const strongLine = strongDeath
                 ? formatStrongDeathLine(strongDeath, fastPeriod === 25 && slowPeriod === 60)
@@ -304,6 +314,7 @@ export async function runScan(markets?: Market[]): Promise<ScanRunResult> {
                 indLine,
                 sentLine,
                 crossActionLine(signal, fastPeriod, slowPeriod, maFastLast, maSlowLast),
+                earnLine,
                 insight,
               ].filter(Boolean).join("\n") + deepLink(normalizedSymbol)
 
