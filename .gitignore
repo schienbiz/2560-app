@@ -11,3 +11,6 @@ dist/
 richmenu*.png
 # Claude Code worktrees: full repo copies — never commit, never test from here.
 .claude/worktrees/
+
+# wrangler dev / dry-run local state
+.wrangler/

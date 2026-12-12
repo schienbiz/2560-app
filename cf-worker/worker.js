@@ -42,6 +42,8 @@ function retarget(request, base) {
   return new Request(url, request);
 }
 
+import { runScheduled } from "./cron.js";
+
 function tag(res, which) {
   // 101 (WebSocket) responses cannot be re-wrapped; pass them through untouched.
   if (res.status === 101) return res;
@@ -50,7 +52,11 @@ function tag(res, which) {
   return out;
 }
 
-export default {
+const handler = {
+  // Cron Trigger: see cron.js. The 4th argument exists only for tests (sleep stub).
+  scheduled(controller, env, _ctx, sleep) {
+    return runScheduled(controller, env, req => handler.fetch(req, env), sleep);
+  },
   async fetch(request, env) {
     const backend = env.BACKEND;
     if (!backend) {
@@ -93,3 +99,5 @@ export default {
     return tag(res, "primary");
   },
 };
+
+export default handler;
