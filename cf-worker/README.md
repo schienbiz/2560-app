@@ -18,10 +18,50 @@
 ## 部署
 ```bash
 cd cf-worker
-npx wrangler login      # 第一次
-npx wrangler deploy
+CLOUDFLARE_API_TOKEN=<Worker 所在帳號的 token> npx wrangler deploy
 ```
-或 CF dashboard → Workers & Pages → two560-app → Edit code 貼上 `worker.js`，Settings → Variables 設 `BACKEND`。
+- **不要 `npx wrangler login`**：那會改掉本機全域 wrangler 登入（其他專案共用）。用該帳號的 API token（範本 *Edit Cloudflare Workers*）放環境變數即可。
+- **不能再用 dashboard「Edit code」貼檔**：2026-12-12 起 Worker 是兩個模組（`worker.js` import `cron.js`），貼單檔會缺 `cron.js`。只用 `wrangler deploy`。
+- `wrangler deploy` 會用 `wrangler.toml` 的 `[vars]` **覆蓋** dashboard 上改過的變數；toml 才是準。
+- 部署前先 `npx wrangler deploy --dry-run` 看 bindings；改了 `worker.js` 結構要先跑 `npx wrangler dev --test-scheduled` 確認 workerd 起得來（見下「主模組只能 export 函式」）。
+
+## Cron Trigger（取代 GitHub Actions 排程，2026-12-12）
+**為什麼**：GitHub 排程 12-05..12-12 延遲 5–17.5 小時（美股開盤前提醒收盤後才到），且 public repo 60 天無活動 GitHub 會自動停用排程。改由一個 `*/30 * * * *` trigger 觸發，`cron.js` 依 **排定時間**（非實際觸發時間）的 UTC 時:分＋星期查 `CRON_SLOTS` 派工；呼叫走 Worker 自己的 fetch（沿用主→備援）。
+
+| UTC | 星期 | 工作 | 端點 |
+|---|---|---|---|
+| 00:00 | 每天 | 早報 | `/internal/morning-summary` |
+| 00:30 | 每天 | 提醒 台股+加密 | `/internal/remind?market=tw,crypto` |
+| 01:00 | 每天 | 掃描 加密 | `/internal/scan?market=crypto` |
+| 06:00 | 一–五 | 掃描 台股 | `/internal/scan?market=tw` |
+| 10:00 | 每天 | 成效回填 | `/internal/outcome` |
+| 12:30 | 一–五 | 提醒 美股 | `/internal/remind?market=us` |
+| 22:00 | 一–五 | 掃描 美股 | `/internal/scan?market=us` |
+
+`tests/cf-worker-cron.test.ts` 會比對這張表與 `.github/workflows/*.yml`，不一致就紅。`backup`（需 pg_dump）與 `health-check`（獨立觀察者）留在 GitHub。
+
+**`CRON_MODE`**：只有剛好 `"live"` 才打後端；其他值或沒設＝`shadow`，每次觸發只記一行 log（`scheduledTime`、`lagMs`、`jobs`），不碰後端。打錯字只會往安全方向錯。
+
+**與 workflow 一致**：先 `/health` 喚醒（4 次 × 30 秒、間隔 20 秒，失敗也照打）、相同逾時、失敗＝連不上／非 2xx／非 JSON／`ok !== true` → 發到同一個 Telegram（`HEALTH_CHECK_*`）。**刻意不同**：掃描只重試 1 次（GitHub 2 次），最壞情況 ≈ 11.5 分 < cron 15 分上限（測試會擋）。只有掃描會重試（有 claims 去重）；早報/提醒/回填一律不重送。
+
+**主模組只能 export 函式**：workerd 把 `worker.js` 的每個具名 export 當 entrypoint，export 常數會讓整個 Worker 起不來（12-12 `wrangler dev` 實測）。常數放 `cron.js`；測試會檢查。
+
+### 上線步驟
+**Phase 0 — shadow（本 PR）**
+1. 部署（見上「部署」）。trigger 建立／修改最多 15 分鐘才生效。
+2. 跑 2–3 天後看 dashboard → two560-app → Logs（Workers Logs），篩 `"cron":"shadow"`：
+   - `lagMs` 分布（觸發準時度官方文件沒寫，這就是要量的）；
+   - **同一個 `scheduledTime` 出現兩次＝重複觸發**（早報沒有去重，live 前必須確認沒有）。
+
+**Phase 1 — live（另開 PR，shadow 數據 OK 才做）**
+1. `npx wrangler secret put INTERNAL_SECRET`、`HEALTH_CHECK_BOT_TOKEN`、`HEALTH_CHECK_CHAT_ID`（值同 GitHub secrets）。
+2. PR：7 個 workflow 由 `schedule` 觸發時直接 `exit 0`（保留 `workflow_dispatch` 手動補跑）→ 合併。
+3. 確認沒有合併前就排進來的遲到 run：`gh run list --event schedule --status queued` 與 `--status in_progress` 都空（遲到的 run 用的是建立當時的 workflow 檔）。
+4. `CRON_MODE = "live"` → deploy。
+5. 隔天再刪 `schedule:` 行，同時把 drift 測試改成對固定清單。
+❗ 新舊不可同時 live：早報沒有去重，會發兩份。
+
+**Phase 2（之後）**：`/__cron` edge-only 回各工作最後成功時間，過期回 500，接外部監控。
 
 ## 切換後端
 改 `wrangler.toml` 的 `BACKEND` 後 `npx wrangler deploy`；或 dashboard → Settings → Variables 改 `BACKEND`（秒級、自動重佈）。
