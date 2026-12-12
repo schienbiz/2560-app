@@ -99,6 +99,16 @@ vi.mock("../src/utils/strong-death.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../src/utils/strong-death.js")>()
   return { ...actual, evaluateStrongDeath: async () => null }
 })
+/** The network lookup is replaced; earningsLine (the wording) stays real, with "today" pinned. */
+const earningsFetch = vi.fn()
+vi.mock("../src/services/earnings.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../src/services/earnings.js")>()
+  return {
+    ...actual,
+    fetchNextEarnings: (...a: unknown[]) => earningsFetch(...a),
+    usEasternDate: () => "2026-12-12",
+  }
+})
 
 import { runScan } from "../cron/scan.js"
 import type { OHLCV } from "../src/engine/types.js"
@@ -162,6 +172,75 @@ describe("runScan", () => {
     })
     release.mockImplementation(async (k: Parameters<typeof keyOf>[0]) => { ledger.delete(keyOf(k)) })
     adapterFetch.mockResolvedValue(crossingSeries())
+    earningsFetch.mockResolvedValue(null)
+  })
+
+  describe("next-earnings line (US crosses only)", () => {
+    /**
+     * alertFor() hard-codes asset_type "crypto", which getMarket() checks FIRST —
+     * so alertFor(…, "2330.TW") is bucketed as crypto, not Taiwan. The first cut
+     * of the "Taiwan never looks it up" case used it and survived the mutation
+     * that made Taiwan look it up. Stocks need asset_type "stock".
+     */
+    const stockAlert = (user: string, symbol: string) => ({
+      ...alertFor(user, "telegram", symbol),
+      watchlist: { user_id: user, platform: "telegram", symbol, asset_type: "stock", label: null },
+    })
+    const usAlert = (user: string, symbol = "PYPL") => stockAlert(user, symbol)
+
+    it("a US cross carries the earnings line, looked up by the cross's symbol", async () => {
+      earningsFetch.mockResolvedValue({ date: "2026-12-17", projected: false, session: "post" })
+      findAlerts.mockResolvedValue([usAlert("u1")])
+
+      const r = await runScan()
+
+      expect(r.notified).toBe(1)
+      expect(earningsFetch).toHaveBeenCalledWith("PYPL")
+      expect(pushTelegram.mock.calls[0][1]).toContain(
+        "⚠️ 預估下次財報 12/17 盤後（5 天後）— 20 個交易日內有財報，走勢可能由財報主導",
+      )
+    })
+
+    it("crypto and Taiwan crosses never look it up", async () => {
+      findAlerts.mockResolvedValue([
+        alertFor("u1", "telegram", "BTCUSDT"),
+        stockAlert("u2", "2330.TW"),
+        stockAlert("u3", "8937.TWO"),
+      ])
+      const r = await runScan()
+      expect(r.notified).toBe(3)
+      expect(earningsFetch).not.toHaveBeenCalled()
+      for (const [, msg] of pushTelegram.mock.calls) expect(msg).not.toContain("財報")
+    })
+
+    it("no date available → the notification still goes out, without the line", async () => {
+      earningsFetch.mockResolvedValue(null)
+      findAlerts.mockResolvedValue([usAlert("u1", "RDW")])
+      const r = await runScan()
+      expect(r.notified).toBe(1)
+      expect(r.alertFailed).toBe(0)
+      expect(pushTelegram.mock.calls[0][1]).not.toContain("財報")
+    })
+
+    it("a lookup that throws cannot take the notification down", async () => {
+      earningsFetch.mockRejectedValue(new Error("boom"))
+      findAlerts.mockResolvedValue([usAlert("u1")])
+      const r = await runScan()
+      expect(r.notified).toBe(1)
+      expect(r.alertFailed).toBe(0)
+      expect(release).not.toHaveBeenCalled()
+    })
+
+    it("the line sits after the action line, before the AI insight", async () => {
+      earningsFetch.mockResolvedValue({ date: "2027-02-02", projected: true, session: null })
+      findAlerts.mockResolvedValue([usAlert("u1")])
+      await runScan()
+      const lines: string[] = pushTelegram.mock.calls[0][1].split("\n")
+      const action = lines.findIndex(l => l.includes("進場區"))
+      const earn = lines.findIndex(l => l.startsWith("📅 預估下次財報 02/02（52 天後，依歷史推算）"))
+      expect(action).toBeGreaterThanOrEqual(0)
+      expect(earn).toBe(action + 1)
+    })
   })
 
   it("detects the cross on the last bar (fixture sanity — otherwise these tests prove nothing)", async () => {
