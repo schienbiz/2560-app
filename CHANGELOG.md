@@ -1,5 +1,45 @@
 # Changelog
 
+## [Unreleased] — front Worker cron trigger (Phase 0: shadow)
+
+Front Worker only (`cf-worker/`); the Render app is unchanged, so no version bump.
+
+### Added
+
+- **A Cloudflare Cron Trigger that can replace the seven GitHub Actions schedules.** GitHub
+  ran them 5–17.5 h late in 12-05..12-12 (the US pre-open reminder arrived after the close),
+  and disables schedules in a public repo after 60 days without activity. One
+  `*/30 * * * *` trigger; `cf-worker/cron.js` maps the firing's *scheduled* UTC time to one
+  of seven slots, so a late firing still runs the right job. Jobs go through the Worker's
+  own fetch handler and get the existing primary → standby failover.
+- Ships in **shadow**: unless `CRON_MODE` is exactly `"live"`, each firing only logs its
+  scheduled time, lag and jobs. Two or three days of logs answer what the docs do not —
+  how late triggers fire and whether one ever fires twice (the morning summary has no
+  dedupe, so a double firing would mean two summaries). Going live is a separate PR that
+  first makes the GitHub schedules no-op; the steps are in `cf-worker/README.md`.
+- Live mode mirrors the workflows: the same `/health` wake-up, timeouts and failure rule
+  (`ok !== true`), alerting to the same Telegram chat. Only scans retry, once instead of
+  twice, so the worst case (~11.5 min) stays under the 15-minute cron limit.
+
+### Fixed before it shipped
+
+- The first cut exported constants from `worker.js`. workerd treats every named export of
+  the main module as an entrypoint and refused to start ("Incorrect type for map entry
+  'ALERT_TIMEOUT_MS'"), which would have taken the whole front door — LINE and Telegram
+  webhooks included — down on deploy. Node tests and `wrangler deploy --dry-run` both
+  passed; only `wrangler dev` caught it. The cron code now lives in `cron.js`, and a test
+  fails if `worker.js` exports anything but functions.
+
+### Tests
+
+- `tests/cf-worker-cron.test.ts` (20): slot times and weekdays, a drift guard that parses
+  `.github/workflows/*.yml` and must match the slot table, the wall-time budget, shadow
+  touching no backend (including a firing 31 minutes late), retry and no-replay rules,
+  missing secrets, and failover. 14 guard mutations, each killed by its named test.
+- Runtime checks in workerd (`wrangler dev`): the Worker starts, the scheduled handler runs
+  in both modes, and a throwaway probe Worker drove `runJob` through the real front-door
+  fetch (wake-up, POST with the secret, timeout signals).
+
 ## [1.9.0] — 2026-12-12
 
 ### Added
