@@ -1,5 +1,51 @@
 # Changelog
 
+## [1.9.0] — 2026-12-12
+
+### Added
+
+- **US cross notifications now say when the next earnings report is expected.** A cross is
+  judged on its 20-trading-day return (`WINDOW_CAL_DAYS.d20` = 28 calendar days); one that
+  lands a few days before a report is mostly a bet on the report, not on the moving
+  averages. The line is `⚠️` inside that window and `📅` beyond it, and on report day it says
+  the report is today rather than "next" — the US scan runs after the close, so the report is
+  already out or landing.
+
+  Source: Nasdaq's public analyst endpoint (Zacks data, no key). The date only exists inside
+  an English sentence; the parser is pinned to wordings captured live on 2026-12-12. What the
+  asterisk in "expected\*" means is not stated anywhere we could read, so no date is ever
+  presented as confirmed: every line says 預估, and Zacks' algorithmic projections add
+  依歷史推算. Any wording other than "expected" is treated as a projection.
+
+  Coverage is partial. Of the 13 US symbols on watchlists on 2026-12-12, 5 had a date (all
+  projections, 38–52 days out) and 8 had none; SPY has no earnings. Symbols reporting within
+  the week (MU, NKE, ACN) did carry dates with a session, which suggests dates fill in as
+  companies announce — an observation, not verified.
+
+  Failure policy: the lookup is an extra line, never a reason to lose the notification. It
+  runs alongside the AI insight call (no added latency), times out at 5 s, returns null on
+  any failure (timeout, non-200, an HTML block page, a reworded sentence), and the scan
+  wraps it in a second catch. Concurrent watchers of one symbol share a single request; a
+  failure is not cached. Crypto and Taiwan crosses never look it up.
+
+  Unverified until the first US cross after deploy: whether api.nasdaq.com answers Render's
+  data-centre IPs. A block shows up as `[earnings] SYM: …` warnings in the Render log and
+  the line is simply absent.
+
+### Tests
+
+- `tests/earnings.test.ts` (22): parser against verbatim live responses, the window edge
+  (day 28 warns, 29 does not), past dates, report day, the New York calendar, and the fetch
+  wrapper's failure, sharing and no-cache-on-failure rules.
+- `tests/scan-run.test.ts` (+5): the line reaches a US push in the right place; crypto,
+  `.TW` and `.TWO` never call it; no date and a throwing lookup both still deliver.
+- All 11 guard mutations are killed by their named test. One first-cut test survived a
+  mutation: `alertFor()` hard-codes `asset_type: "crypto"`, which `getMarket()` checks first,
+  so the "Taiwan never looks it up" case was really testing crypto. Taiwan cases now use
+  `asset_type: "stock"`.
+
+Note: entries for 1.7.8–1.8.1 were never written here; this entry does not backfill them.
+
 ## [1.7.7] — 2026-09-09
 
 The three follow-ups the Phase 1 NO-GO decision left behind, in the order they were listed.
