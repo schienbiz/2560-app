@@ -89,9 +89,17 @@ jobs:
           MSG=$(printf '%s\n%s\n%s' "$HEADER" "$L2" "$L3")
           echo "$MSG"
 
-          curl -s -X POST \
+          # Read Telegram's answer. Until 2026-12-14 it went to /dev/null, and the
+          # secrets pointed at a chat that never got these reports: every run was
+          # green while no alert reached anyone. Not delivered = this run fails.
+          tg=$(curl -s --max-time 30 -X POST \
             "https://api.telegram.org/bot${{ secrets.HEALTH_CHECK_BOT_TOKEN }}/sendMessage" \
             --data-urlencode "chat_id=${{ secrets.HEALTH_CHECK_CHAT_ID }}" \
-            --data-urlencode "text=${MSG}" > /dev/null
+            --data-urlencode "text=${MSG}")
+          if [ "$(echo "$tg" | jq -r '.ok' 2>/dev/null)" != "true" ]; then
+            detail=$(echo "$tg" | jq -c '{error_code,description}' 2>/dev/null)
+            echo "::error::Telegram did not deliver the report: ${detail:-no readable reply}"
+            exit 1
+          fi
 
           [ "$CRITICAL_FAILS" -eq 0 ] || exit 1
