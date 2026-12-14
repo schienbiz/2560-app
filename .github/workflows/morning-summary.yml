@@ -8,6 +8,11 @@ on:
 jobs:
   morning-summary:
     runs-on: ubuntu-latest
+    # The Cloudflare cron trigger (cf-worker/cron.js) runs this job now: GitHub's
+    # schedule fired 8–17.5 h late, and the two must never both run (the morning
+    # summary has no dedupe). A scheduled run is skipped; run it by hand
+    # (workflow_dispatch) to catch up a missed slot. The schedule: line goes next.
+    if: github.event_name != 'schedule'
     steps:
       - name: Wake up Render
         run: |

@@ -122,6 +122,36 @@ describe("slot table", () => {
   })
 })
 
+describe("hand-over from GitHub schedules (Phase 1)", () => {
+  const dir = join(__dirname, "../.github/workflows")
+  const workflows = readdirSync(dir).map(f => ({ f, y: readFileSync(join(dir, f), "utf8") }))
+  const scheduled = workflows.filter(w => /\n\s*schedule:/.test(w.y))
+  const replaced = scheduled.filter(w => /secrets\.APP_URL \}\}\/internal\//.test(w.y))
+  // Job level (4 spaces): skips the whole job. A step-level `if:` (8 spaces) would not.
+  const SKIP = /\n {4}if: github\.event_name != 'schedule'\n/
+  const mode = readFileSync(join(__dirname, "../cf-worker/wrangler.toml"), "utf8").match(/^CRON_MODE\s*=\s*"([^"]*)"/m)?.[1]
+
+  it("every workflow a slot replaces skips its scheduled runs and can still be run by hand", () => {
+    expect(replaced.map(w => w.f).sort()).toEqual(
+      ["morning-summary.yml", "outcome.yml", "remind-us.yml", "remind.yml", "scan-crypto.yml", "scan-tw.yml", "scan-us.yml"])
+    for (const w of replaced) {
+      expect(w.y, w.f).toMatch(SKIP)
+      expect(w.y, w.f).toMatch(/\n\s*workflow_dispatch:/)
+    }
+  })
+
+  it("backup and health check keep their GitHub schedules (pg_dump; an outside observer)", () => {
+    const kept = scheduled.filter(w => !replaced.includes(w)).map(w => w.f).sort()
+    expect(kept).toEqual(["backup.yml", "health-check.yml"])
+    for (const f of kept) expect(workflows.find(w => w.f === f)!.y, f).not.toMatch(SKIP)
+  })
+
+  it("wrangler.toml is live only while no replaced workflow can fire on schedule (no double morning summary)", () => {
+    expect(["live", "shadow"]).toContain(mode)
+    if (mode === "live") for (const w of replaced) expect(w.y, w.f).toMatch(SKIP)
+  })
+})
+
 describe("mode", () => {
   it("only the exact string 'live' is live", () => {
     expect(cronMode({})).toBe("shadow")
