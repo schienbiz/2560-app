@@ -47,19 +47,24 @@ CLOUDFLARE_API_TOKEN=<Worker 所在帳號的 token> npx wrangler deploy
 **主模組只能 export 函式**：workerd 把 `worker.js` 的每個具名 export 當 entrypoint，export 常數會讓整個 Worker 起不來（12-12 `wrangler dev` 實測）。常數放 `cron.js`；測試會檢查。
 
 ### 上線步驟
-**Phase 0 — shadow（本 PR）**
-1. 部署（見上「部署」）。trigger 建立／修改最多 15 分鐘才生效。
-2. 跑 2–3 天後看 dashboard → two560-app → Logs（Workers Logs），篩 `"cron":"shadow"`：
-   - `lagMs` 分布（觸發準時度官方文件沒寫，這就是要量的）；
-   - **同一個 `scheduledTime` 出現兩次＝重複觸發**（早報沒有去重，live 前必須確認沒有）。
+**Phase 0 — shadow（PR #31，2026-12-13 部署）— ✅ 完成**
+- 12-13 04:30Z → 12-14 22:00Z 實測：每個 `:00`/`:30` 都觸發、**同一個 `scheduledTime` 0 次重複**、0 錯誤；平日槽（06:00 / 12:30 / 22:00）各觸發 1 次、派對工作。同期 GitHub 排程延遲 8.3–17.5 小時。
+- **延遲要用「實際時間 − 名目 :00/:30」算（固定約 32 秒）**：CF 把 `scheduledTime` 設在該分鐘內的某一秒（例如 `:00:31`），`lagMs` 只量到那一秒之後（約 1 秒），會低估。
+- 查 Workers Logs 時 `$workers.eventType` 的值是 **`scheduled`**（不是 `cron`；用 `cron` 過濾會得到 0 筆）。
+- timeout 實測（12-14，`wrangler dev` + 本機慢伺服器）：`AbortSignal.timeout` 有效：240 秒中斷、隔 20 秒重試、第二次也逾時 → `no response (TimeoutError)`、`attempts: 2`。
 
-**Phase 1 — live（另開 PR，shadow 數據 OK 才做）**
-1. `npx wrangler secret put INTERNAL_SECRET`、`HEALTH_CHECK_BOT_TOKEN`、`HEALTH_CHECK_CHAT_ID`（值同 GitHub secrets）。
-2. PR：7 個 workflow 由 `schedule` 觸發時直接 `exit 0`（保留 `workflow_dispatch` 手動補跑）→ 合併。
-3. 確認沒有合併前就排進來的遲到 run：`gh run list --event schedule --status queued` 與 `--status in_progress` 都空（遲到的 run 用的是建立當時的 workflow 檔）。
-4. `CRON_MODE = "live"` → deploy。
-5. 隔天再刪 `schedule:` 行，同時把 drift 測試改成對固定清單。
-❗ 新舊不可同時 live：早報沒有去重，會發兩份。
+**Phase 1 — live（本 PR）** — 合併／部署前都要再確認一次這份清單。
+1. **秘密值（值不經過聊天、不印出）**：`HEALTH_CHECK_*` 在本機 `~/.2560-alert-secrets`（@two560_bot → 擁有者私訊，2026-12-14 設定，GitHub secrets 同值）；`INTERNAL_SECRET` 在 repo 根目錄 `.env`。
+   - 先驗證 `INTERNAL_SECRET` 跟線上一致：`POST $APP_URL/internal/scan?market=__none__`，回 200 `ok:true`＝一致、回 403＝不一致。這個呼叫沒有副作用：沒有 alert 符合不存在的市場，會在抓資料、寫入、推播之前就 return。
+   - `grep '^INTERNAL_SECRET=' ../.env | cut -d= -f2- | tr -d '\r\n' | npx wrangler secret put INTERNAL_SECRET`；兩個 `HEALTH_CHECK_*` 從 `~/.2560-alert-secrets` 用同樣方式灌入（`tr` 去掉結尾換行：wrangler 會不會自己去掉沒有驗證過）。每次 `secret put` 都會用目前的程式碼（shadow）建一個新版本並部署，沒有風險。
+2. **合併本 PR 的時段：13:00–21:30Z**（台北 21:00–05:30），讓合併到上線之間沒有任何時段。
+3. **等遲到的 run 跑完**：`gh run list --event schedule --status queued` 和 `--status in_progress` 都要是空的。合併**之後**才建立的 run 會用新的 workflow 檔而被跳過（看它的 head SHA＝合併 commit、job 狀態是 skipped）。
+4. **部署**（先 `git pull --ff-only` 到含本 PR 的 main）：輸出必須同時看到 `env.CRON_MODE ("live")` 和 `schedule: */30 * * * *`。**避開任何時段前後 15 分鐘**：`wrangler dev` 重新載入時會把還在跑的 scheduled 事件再跑一次（12-14 實測）；正式環境部署時會怎樣沒有驗證過，避開就不用賭。
+5. **補跑（一定要做）**：GitHub 延遲 8–17.5 小時，所以合併前一段時間內、run 還沒被建立的時段，之後建立時會被跳過，而 Cloudflare 只負責上線**之後**的時段 → 那些工作兩邊都沒跑。7 個 workflow 逐一比對「最後一次真的有執行的 run」與之後的名目時段，缺的用 `gh workflow run <檔名>` 補：掃描可以放心補（claims 去重）、提醒會查 `sent:false`、回填本來就會自己補回（可省略）、**早報只有在那天沒發出時才補**。
+6. 看第一個 live 時段：Workers Logs 有 `{"cron":"result",…,"ok":true}`，且沒有收到 🔴 告警。
+7. 隔天：刪掉 7 個 workflow 的 `schedule:` 行，drift 測試改成對照固定清單，交接測試一起改。
+- **回滾順序**：先把 `CRON_MODE` 改回 `"shadow"` 並部署，**再**撤掉 workflow 裡的跳過判斷；順序反過來，就會有一段時間兩邊同時在跑（早報發兩份）。
+- ❗ 新舊不可同時 live：早報沒有去重，會發兩份。`tests/cf-worker-cron.test.ts` 會擋住「toml 是 live，但還有 workflow 會在排程時執行」。
 
 **Phase 2（之後）**：`/__cron` edge-only 回各工作最後成功時間，過期回 500，接外部監控。
 
