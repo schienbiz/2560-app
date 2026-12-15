@@ -89,9 +89,9 @@ jobs:
           MSG=$(printf '%s\n%s\n%s' "$HEADER" "$L2" "$L3")
           echo "$MSG"
 
-          # Read Telegram's answer. Until 2026-12-14 it went to /dev/null, and the
-          # secrets pointed at a chat that never got these reports: every run was
-          # green while no alert reached anyone. Not delivered = this run fails.
+          # Read Telegram's answer. Until 2026-12-14 it went to /dev/null: every run
+          # was green while the owner's Telegram received none of these reports
+          # (secrets replaced that day). Not delivered = this run fails.
           tg=$(curl -s --max-time 30 -X POST \
             "https://api.telegram.org/bot${{ secrets.HEALTH_CHECK_BOT_TOKEN }}/sendMessage" \
             --data-urlencode "chat_id=${{ secrets.HEALTH_CHECK_CHAT_ID }}" \
