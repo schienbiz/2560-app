@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.9.1] — 2026-12-16
+
+### Fixed
+
+- **A job could fail when Render and Neon woke up together.** On 2026-12-16 at 00:30Z the
+  Cloudflare cron (punctual, so it often arrives after both have gone idle) started the
+  Render backend; 9 s after boot the first query failed with `PrismaClientInitializationError:
+  Can't reach database server`, and the remind job returned HTTP 500 (nothing was due, so no
+  reminder was lost). Neon's docs name the cause: Prisma gives up before a suspended compute
+  is active again. `src/db.ts` now adds `connect_timeout=15` and `pool_timeout=20` to
+  `DATABASE_URL` when it sets neither, appended as text so nothing else in the string is
+  re-encoded. Both are needed — measured against an address that never answers: no
+  parameters failed at 5.0 s; `connect_timeout=15` alone still failed at 10.1 s (the pool's
+  own 10 s limit); both together waited 15.0 s. A value already in the URL wins.
+
 ## [Unreleased] — front Worker cron trigger (Phase 0: shadow)
 
 Front Worker only (`cf-worker/`); the Render app is unchanged, so no version bump.
