@@ -24,7 +24,7 @@
 // One deliberate difference: scans retry once (GitHub: twice) so the worst case
 // stays under the 15-minute cron wall limit — see cronWorstCaseMs().
 
-/** Mirrors .github/workflows/*.yml — tests/cf-worker-cron.test.ts fails on drift. */
+/** Each hand-run workflow (.github/workflows/*.yml) names its slot here; tests/cf-worker-cron.test.ts fails on drift. */
 export const CRON_SLOTS = [
   { at: "00:00", days: "daily",    job: "morning-summary", path: "/internal/morning-summary",         timeoutMs: 240_000, retries: 0 },
   { at: "00:30", days: "daily",    job: "remind",          path: "/internal/remind?market=tw,crypto", timeoutMs: 60_000,  retries: 0 },

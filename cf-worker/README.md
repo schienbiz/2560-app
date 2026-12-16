@@ -62,7 +62,7 @@ CLOUDFLARE_API_TOKEN=<Worker 所在帳號的 token> npx wrangler deploy
 4. **部署**（先 `git pull --ff-only` 到含本 PR 的 main）：輸出必須同時看到 `env.CRON_MODE ("live")` 和 `schedule: */30 * * * *`。**避開任何時段前後 15 分鐘**：`wrangler dev` 重新載入時會把還在跑的 scheduled 事件再跑一次（12-14 實測）；正式環境部署時會怎樣沒有驗證過，避開就不用賭。
 5. **補跑（一定要做）**：GitHub 延遲 8–17.5 小時，所以合併前一段時間內、run 還沒被建立的時段，之後建立時會被跳過，而 Cloudflare 只負責上線**之後**的時段 → 那些工作兩邊都沒跑。7 個 workflow 逐一比對「最後一次真的有執行的 run」與之後的名目時段，缺的用 `gh workflow run <檔名>` 補：掃描可以放心補（claims 去重）、提醒會查 `sent:false`、回填本來就會自己補回（可省略）、**早報只有在那天沒發出時才補**。
 6. 看第一個 live 時段：Workers Logs 有 `{"cron":"result",…,"ok":true}`，且沒有收到 🔴 告警。
-7. 隔天：刪掉 7 個 workflow 的 `schedule:` 行，drift 測試改成對照固定清單，交接測試一起改。
+7. ✅（2026-12-16）刪掉 7 個 workflow 的 `schedule:` 行；每個 workflow 改用註解寫明自己對應的 `cron.js` 時段，drift 測試比對這行註解。跳過判斷保留，萬一有人把 `schedule:` 加回去也不會兩邊同時跑。
 - **回滾順序**：先把 `CRON_MODE` 改回 `"shadow"` 並部署，**再**撤掉 workflow 裡的跳過判斷；順序反過來，就會有一段時間兩邊同時在跑（早報發兩份）。
 - ❗ 新舊不可同時 live：早報沒有去重，會發兩份。`tests/cf-worker-cron.test.ts` 會擋住「toml 是 live，但還有 workflow 會在排程時執行」。
 

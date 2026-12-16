@@ -14,9 +14,8 @@ BACKEND = "https://two560-app-2.onrender.com"
 # unreachable for a GET/HEAD. See worker.js. Both backends share one Neon DB.
 BACKEND_STANDBY = "https://two560-app.onrender.com"
 # Cron dispatch — see cron.js. Only "live" calls the backends; anything else (or
-# unset) only logs each firing. Live since Phase 1 (2026-12): the seven GitHub
-# workflows skip scheduled runs. Merging this does NOT deploy the Worker — deploy
-# by hand only after no scheduled GitHub run is queued or in progress (README).
+# unset) only logs each firing. Live since 2026-12-15 (Phase 1): the seven GitHub
+# workflows have no schedule and run only by hand. A deploy is still by hand.
 CRON_MODE = "live"
 
 # One trigger for all seven jobs; worker.js picks the job from the UTC slot.
