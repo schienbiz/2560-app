@@ -1,17 +1,17 @@
 name: Reminders — TW stocks + Crypto
 
 on:
-  schedule:
-    - cron: "30 0 * * *"   # 8:30 AM Taipei (UTC+8), daily — before TW market open + after crypto daily candle
+  # Scheduled by the Cloudflare cron trigger: cf-worker/cron.js slot 00:30 UTC daily.
+  # Run it here by hand only to catch up a missed slot.
   workflow_dispatch:
 
 jobs:
   remind:
     runs-on: ubuntu-latest
-    # The Cloudflare cron trigger (cf-worker/cron.js) runs this job now: GitHub's
+    # The Cloudflare cron trigger (cf-worker/cron.js) runs this job: GitHub's
     # schedule fired 8–17.5 h late, and the two must never both run (the morning
-    # summary has no dedupe). A scheduled run is skipped; run it by hand
-    # (workflow_dispatch) to catch up a missed slot. The schedule: line goes next.
+    # summary has no dedupe). This workflow has no schedule: on purpose; the guard
+    # stays so that adding one back cannot double-run the job.
     if: github.event_name != 'schedule'
     steps:
       - name: Wake up Render

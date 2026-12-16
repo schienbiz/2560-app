@@ -1,7 +1,7 @@
 /**
  * Front Worker cron dispatch. Rules it must hold:
  *  - shadow (anything but CRON_MODE="live") never calls a backend;
- *  - the slot table matches the GitHub workflows it replaces;
+ *  - the slot table matches the hand-run workflows (the slot each one names);
  *  - a completed call is never replayed (only scans retry, and only when no
  *    answer or a non-2xx came back), and every failure alerts;
  *  - no slot can outlive the 15-minute cron wall limit.
@@ -98,17 +98,17 @@ describe("slot table", () => {
     expect(empty).toBe(41)
   })
 
-  it("matches every scheduled GitHub workflow that calls /internal (drift guard)", () => {
+  it("matches the slot each hand-run workflow names (drift guard)", () => {
     const dir = join(__dirname, "../.github/workflows")
     const found: { at: string; days: string; path: string }[] = []
     for (const f of readdirSync(dir)) {
       const y = readFileSync(join(dir, f), "utf8")
-      const cron = y.match(/cron:\s*"(\d+) (\d+) \* \* (\*|1-5)"/)
       // Only the URL actually called; comments in the files also mention /internal paths.
       const path = y.match(/secrets\.APP_URL \}\}(\/internal\/[a-z-]+(?:\?market=[a-z,]+)?)/)
-      if (!cron || !path) continue
-      const at = `${cron[2].padStart(2, "0")}:${cron[1].padStart(2, "0")}`
-      found.push({ at, days: cron[3] === "1-5" ? "weekdays" : "daily", path: path[1] })
+      if (!path) continue
+      const slotNote = y.match(/cf-worker\/cron\.js slot (\d\d:\d\d) UTC (daily|Mon–Fri)/)
+      expect(slotNote, `${f} names no cron.js slot`).not.toBeNull()
+      found.push({ at: slotNote![1], days: slotNote![2] === "Mon–Fri" ? "weekdays" : "daily", path: path[1] })
     }
     const table = (CRON_SLOTS as Slot[]).map(s => ({ at: s.at, days: s.days, path: s.path }))
     const key = (x: { at: string; path: string }) => `${x.at} ${x.path}`
@@ -125,30 +125,34 @@ describe("slot table", () => {
 describe("hand-over from GitHub schedules (Phase 1)", () => {
   const dir = join(__dirname, "../.github/workflows")
   const workflows = readdirSync(dir).map(f => ({ f, y: readFileSync(join(dir, f), "utf8") }))
-  const scheduled = workflows.filter(w => /\n\s*schedule:/.test(w.y))
-  const replaced = scheduled.filter(w => /secrets\.APP_URL \}\}\/internal\//.test(w.y))
+  // The `on:` key itself (2 spaces), not the word in a comment.
+  const SCHEDULE = /^ {2}schedule:\s*$/m
+  const replaced = workflows.filter(w => /secrets\.APP_URL \}\}\/internal\//.test(w.y))
   // Job level (4 spaces): skips the whole job. A step-level `if:` (8 spaces) would not.
   const SKIP = /\n {4}if: github\.event_name != 'schedule'\n/
   const mode = readFileSync(join(__dirname, "../cf-worker/wrangler.toml"), "utf8").match(/^CRON_MODE\s*=\s*"([^"]*)"/m)?.[1]
 
-  it("every workflow a slot replaces skips its scheduled runs and can still be run by hand", () => {
+  it("the seven jobs the Worker runs have no GitHub schedule, keep workflow_dispatch and the skip guard", () => {
     expect(replaced.map(w => w.f).sort()).toEqual(
       ["morning-summary.yml", "outcome.yml", "remind-us.yml", "remind.yml", "scan-crypto.yml", "scan-tw.yml", "scan-us.yml"])
     for (const w of replaced) {
+      expect(w.y, w.f).not.toMatch(SCHEDULE)
+      expect(w.y, w.f).toMatch(/^ {2}workflow_dispatch:/m)
       expect(w.y, w.f).toMatch(SKIP)
-      expect(w.y, w.f).toMatch(/\n\s*workflow_dispatch:/)
     }
   })
 
-  it("backup and health check keep their GitHub schedules (pg_dump; an outside observer)", () => {
-    const kept = scheduled.filter(w => !replaced.includes(w)).map(w => w.f).sort()
+  it("only backup and health check keep a GitHub schedule (pg_dump; an outside observer)", () => {
+    const kept = workflows.filter(w => SCHEDULE.test(w.y)).map(w => w.f).sort()
     expect(kept).toEqual(["backup.yml", "health-check.yml"])
     for (const f of kept) expect(workflows.find(w => w.f === f)!.y, f).not.toMatch(SKIP)
   })
 
-  it("wrangler.toml is live only while no replaced workflow can fire on schedule (no double morning summary)", () => {
+  it("wrangler.toml is live only while none of the seven can fire on a GitHub schedule (no double morning summary)", () => {
     expect(["live", "shadow"]).toContain(mode)
-    if (mode === "live") for (const w of replaced) expect(w.y, w.f).toMatch(SKIP)
+    if (mode === "live") for (const w of replaced) {
+      expect(SCHEDULE.test(w.y) && !SKIP.test(w.y), w.f).toBe(false)
+    }
   })
 })
 
