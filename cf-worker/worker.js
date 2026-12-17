@@ -18,6 +18,8 @@
 //      路由層在進到 app 之前就擋下（app 自己的回應沒有這個 header），任何方法都安全重送。
 //   2. 連不上主後端 (fetch 拋錯) —— 只限 GET/HEAD。POST (webhook、scan) 可能
 //      已被處理一半，重送會重複推播，所以不做。
+//   3. 主後端前面的 Cloudflare 回 429 挑戰頁（2026-12-16 22:00Z scan-us；11-03～12-01
+//      事故同樣子）—— 請求沒進到 app（Render log 那段完全沒有行），任何方法都安全重送。
 //  WebSocket 升級不做備援。回應帶 `x-2560-backend: primary|standby` 方便查證。
 
 /**
@@ -30,6 +32,23 @@
  */
 export function isRenderSuspended(res) {
   return res.status >= 400 && res.headers.has("x-render-routing");
+}
+
+/**
+ * Did the Cloudflare edge in front of Render turn the request away with a 429
+ * ("Just a moment..." challenge) before it reached the app? Then replaying it on
+ * the standby is safe for any method, as with a routing-layer answer.
+ *  - The app itself never answers 429 (every 429 in src/ is one it receives).
+ *  - Every app answer carries `x-render-origin-server: Render` (checked live
+ *    2026-12-17 on a 200 and a 404); an edge challenge is made before any origin.
+ *  - Cloudflare marks challenge answers with `cf-mitigated: challenge`.
+ * So: a 429 that is a marked challenge, or that no origin produced. If an edge 429
+ * ever carried the origin header and no mark, this is false and the 429 is
+ * returned as before: the rule can miss a failover, never cause a double run.
+ */
+export function isEdgeChallenge(res) {
+  return res.status === 429 &&
+    (res.headers.has("cf-mitigated") || !res.headers.has("x-render-origin-server"));
 }
 
 function retarget(request, base) {
@@ -93,7 +112,7 @@ const handler = {
       if (!idempotent) throw err;
       return tag(await fetch(retarget(replay, standby)), "standby");
     }
-    if (isRenderSuspended(res)) {
+    if (isRenderSuspended(res) || isEdgeChallenge(res)) {
       return tag(await fetch(retarget(replay, standby)), "standby");
     }
     return tag(res, "primary");

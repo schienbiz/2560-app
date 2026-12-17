@@ -1,5 +1,23 @@
 # Changelog
 
+## [Unreleased] — front Worker: fail over on an edge 429
+
+Front Worker only (`cf-worker/worker.js`); the Render app is unchanged, so no version bump.
+Merging does not deploy the Worker: deploy it by hand, away from a cron slot.
+
+### Fixed
+
+- **A 429 challenge in front of the primary backend no longer fails the request.** On
+  2026-12-16 at 22:00Z the US scan got `HTTP 429` and Cloudflare's "Just a moment..." page
+  twice (the retry too); the Render log shows nothing at that time, so the app never saw it.
+  The 2026-11-03..12-01 outage looked the same. The Worker failed over only on a Render
+  routing answer (`x-render-routing`), so it returned the 429. It now also replays on the
+  standby a 429 that Cloudflare marks as a challenge (`cf-mitigated`) or that no origin made
+  (no `x-render-origin-server`, which every app answer carries). The app never answers 429
+  itself, so a replay cannot run a job twice; an edge 429 that looks like an app answer is
+  still returned as before. Both backends were blocked in November, so this does not help
+  every time.
+
 ## [1.9.1] — 2026-12-16
 
 ### Fixed
