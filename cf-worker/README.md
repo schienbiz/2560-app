@@ -78,3 +78,9 @@ CLOUDFLARE_API_TOKEN=<Worker 所在帳號的 token> npx wrangler deploy
 - 已確認：tracked 檔無寫死 secret、`.env` 未被 git 追蹤、git 歷史無 `.env`。所有機密走 Render env / GitHub Actions secrets。
 
 若哪天非 private 不可，須同時：(a) atungc2020 改用 deploy-hook-only（不靠 clone）；(b) 解決跨帳號 GitHub 授權。在那之前，**把「轉 private」當成不存在的選項**。
+
+### 429 交給 GitHub 補跑（2026-12-19）
+
+- cron 改在每小時 :07、:37 觸發（時段照分鐘對應，不變）。
+- 工作被 Render 前端回 429 擋下時，Worker 用 `GH_DISPATCH_TOKEN` 觸發同名 workflow（`via=primary`，GitHub runner 直連 Render，不經 Worker 共用 IP），並發 🟡 通知；補跑本身失敗會由 workflow 發 🔴。
+- `GH_DISPATCH_TOKEN`：GitHub fine-grained token，只給 schienbiz/2560-app 的 Actions: Read and write。用 `wrangler secret put GH_DISPATCH_TOKEN --name two560-app`（stdin 灌入，不經聊天）。沒有它時 🔴 告警會寫明原因。
