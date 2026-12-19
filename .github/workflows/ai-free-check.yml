@@ -1,0 +1,68 @@
+name: Weekly free AI check
+
+# Which free AI models still work for us, and which new ones appeared. No API keys:
+# see scripts/ai-free-check.mjs for the sources and what each can and cannot tell.
+# GitHub's schedule runs hours late; for a weekly report that does not matter.
+on:
+  schedule:
+    - cron: "20 2 * * 1"   # Monday 02:20 UTC (10:20 Taipei)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read   # to fetch last week's artifact (the baseline for the diff)
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch last week's state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Newest unexpired artifact of this workflow. None (first run, or older
+          # than the 90-day retention) = no baseline; the report says so.
+          url=$(gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts?name=ai-free-state&per_page=1" \
+            --jq '[.artifacts[] | select(.expired == false)][0].archive_download_url // empty')
+          if [ -n "$url" ]; then
+            gh api "$url" > state.zip && unzip -o -q state.zip && echo "baseline: $(jq -r .checkedAt state.json)"
+          else
+            echo "no baseline"
+          fi
+
+      - name: Check
+        run: |
+          set -euo pipefail
+          in=-; [ -f state.json ] && in=state.json
+          node scripts/ai-free-check.mjs "$in" new-state.json > report.txt
+          cat report.txt
+          mv new-state.json state.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai-free-state
+          path: state.json
+          retention-days: 90
+
+      - name: Send to Telegram
+        run: |
+          set -euo pipefail
+          # Not delivered = this run fails (health-check.yml learned this the hard way).
+          tg=$(curl -s --max-time 30 -X POST \
+            "https://api.telegram.org/bot${{ secrets.HEALTH_CHECK_BOT_TOKEN }}/sendMessage" \
+            --data-urlencode "chat_id=${{ secrets.HEALTH_CHECK_CHAT_ID }}" \
+            --data-urlencode "text@report.txt")
+          if [ "$(echo "$tg" | jq -r '.ok' 2>/dev/null)" != "true" ]; then
+            echo "::error::Telegram did not deliver the report: $(echo "$tg" | jq -c '{error_code,description}' 2>/dev/null)"
+            exit 1
+          fi
+
+      - name: Alert on failure
+        if: failure()
+        run: |
+          curl -s -X POST "https://api.telegram.org/bot${{ secrets.HEALTH_CHECK_BOT_TOKEN }}/sendMessage" \
+            -d chat_id="${{ secrets.HEALTH_CHECK_CHAT_ID }}" \
+            -d text="🔴 2560 每週免費 AI 檢查失敗 — 查 Actions log（來源網站改版或擋了 GitHub runner）。" > /dev/null || true

@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased] — weekly free AI check
+
+Workflow and script only; the Render app is unchanged, so no version bump.
+
+### Added
+
+- **`ai-free-check.yml`: every Monday, a Telegram report on the free AI models.** No API keys.
+  Workers AI: the configured model is ✅ while its docs page answers 200 (a retired model's page
+  redirects), and the last 8 days of Workers AI changelog items that mention deprecation are
+  listed for a human to read — not judged, since a deprecation notice also names the
+  replacements. OpenRouter: free models diffed against last week (state kept as this
+  workflow's artifact), each new one with its serving provider; Google AI Studio and NVIDIA are
+  flagged because their free tiers may train on prompts. Groq has no keyless model list and its
+  deprecations page names every model, retired or not, so it is reported as not checked.
 ## [1.10.0] — 2026-12-19
 
 ### Changed
