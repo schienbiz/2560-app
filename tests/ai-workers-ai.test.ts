@@ -67,3 +67,67 @@ describe("Workers AI provider", () => {
     expect(calls.some(c => /nvidia|openrouter/.test(c.url))).toBe(false)
   })
 })
+
+describe("per-provider timeout (Gemma measured 9–16 s on 2026-12-19)", () => {
+  // fetch that only ends when the caller aborts it
+  function hangingFetch() {
+    vi.stubGlobal("fetch", (url: string, init: { body: string; signal: AbortSignal }) => {
+      calls.push({ url, auth: "", body: JSON.parse(init.body) })
+      return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError"))))
+    })
+  }
+  async function settledAfter(run: () => Promise<unknown>, ms: number) {
+    let settled = false
+    run().then(() => { settled = true }, () => { settled = true })
+    await vi.advanceTimersByTimeAsync(ms)
+    return settled
+  }
+  afterEach(() => { vi.useRealTimers() })
+
+  it("Workers AI gets 30 s: still waiting at 20 s, given up by 30 s", async () => {
+    vi.useFakeTimers(); hangingFetch()
+    env({ CF_ACCOUNT_ID: "acc123", CF_AI_TOKEN: "cft" })
+    const { chat } = await import("../src/services/ai.js")
+    let settled = false
+    chat("q").then(() => { settled = true }, () => { settled = true })
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(settled).toBe(false)
+    await vi.advanceTimersByTimeAsync(10_001)
+    expect(settled).toBe(true)
+  })
+
+  it("Groq keeps 15 s", async () => {
+    vi.useFakeTimers(); hangingFetch()
+    env({ GROQ_API_KEY: "g" })
+    const { chat } = await import("../src/services/ai.js")
+    // two Groq models in sequence, 15 s each
+    expect(await settledAfter(() => chat("q"), 30_001)).toBe(true)
+    expect(calls).toHaveLength(2)
+  })
+
+  it("multiChat drafts honour the same per-provider timeout", async () => {
+    vi.useFakeTimers(); hangingFetch()
+    env({ GROQ_API_KEY: "g", CF_ACCOUNT_ID: "acc123", CF_AI_TOKEN: "cft" })
+    const { multiChat } = await import("../src/services/ai.js")
+    let settled = false
+    multiChat("q").then(() => { settled = true }, () => { settled = true })
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(settled).toBe(false) // nobody answered in the 13 s window: still waiting for Gemma's draft
+    await vi.advanceTimersByTimeAsync(10_001)
+    expect(settled).toBe(true)
+  })
+
+  it("multiChat: Groq failing fast and Gemma answering at 18 s returns Gemma's answer", async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal("fetch", (url: string, init: { body: string }) => {
+      const body = JSON.parse(init.body); calls.push({ url, auth: "", body })
+      if (!url.includes("cloudflare")) return Promise.resolve(new Response("busy", { status: 503 }))
+      return new Promise(r => setTimeout(() => r(new Response(JSON.stringify({ choices: [{ message: { content: "gemma answer" } }] }))), 18_000))
+    })
+    env({ GROQ_API_KEY: "g", CF_ACCOUNT_ID: "acc123", CF_AI_TOKEN: "cft" })
+    const { multiChat } = await import("../src/services/ai.js")
+    const out = multiChat("q")
+    await vi.advanceTimersByTimeAsync(18_001)
+    await expect(out).resolves.toBe("gemma answer")
+  })
+})

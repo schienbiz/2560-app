@@ -14,6 +14,13 @@
   Needs `CF_ACCOUNT_ID` and `CF_AI_TOKEN` (a token with only the Workers AI permission); with
   either missing the provider is skipped. `NVIDIA_API_KEY` / `OPENROUTER_API_KEY` are no longer
   read.
+- **Workers AI waits 30 s; Groq keeps 15 s.** Measured 2026-12-19 over REST with the real system
+  prompt and max_tokens 1000, thinking off: 15.8 / 9.3 / 10.4 s for ~500–630 tokens, so one call
+  in three would have been cut off. Thinking really is off over REST (control with it on: 2242
+  characters of reasoning, budget used up, answer cut off).
+- **multiChat keeps waiting when nobody answered within its 13 s window**, until each call's own
+  timeout. Before, Groq failing fast plus a 15 s Gemma reply made `/api/ai/analyze` answer
+  "所有 AI 服務均失敗" just before Gemma replied. When someone has answered, unchanged.
 
 ## [Unreleased] — front Worker: fail over on an edge 429
 
