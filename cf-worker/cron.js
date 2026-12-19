@@ -46,7 +46,7 @@ export const CRON_WALL_LIMIT_MS = 15 * 60_000
 export function cronWorstCaseMs(slot) {
   const wake = WAKE_TRIES * WAKE_TIMEOUT_MS + (WAKE_TRIES - 1) * WAKE_GAP_MS
   const main = (slot.retries + 1) * slot.timeoutMs + slot.retries * RETRY_GAP_MS
-  return wake + main + ALERT_TIMEOUT_MS
+  return wake + main + GH_DISPATCH_TIMEOUT_MS + ALERT_TIMEOUT_MS
 }
 
 /**
@@ -115,8 +115,47 @@ export async function runJob(slot, env, frontDoor, sleep = realSleep) {
   return { ...outcome, attempts }
 }
 
-async function sendAlert(env, slot, outcome) {
-  const text = `🔴 2560 ${slot.job} 失敗（CF cron）— ${outcome.reason}${outcome.detail ? `\n${outcome.detail}` : ""}`
+// 429 fallback (2026-12-19). Render's edge answered the Worker with a 429 challenge
+// on 2026-12-16 and 12-18 at 22:00Z, both backends at once. Every Worker reaches
+// another Cloudflare zone from one shared IP (Cloudflare docs: 2a06:98c0:3600::103),
+// so the job is handed to its GitHub workflow with via=primary, whose runner calls
+// Render directly. Only a 429: the app never answers 429, so the job did not run
+// and running it elsewhere cannot run it twice. A timeout or 5xx may have run it.
+export const GH_REPO = "schienbiz/2560-app"
+export const GH_DISPATCH_TIMEOUT_MS = 10_000
+
+export function isEdgeBlocked(outcome) {
+  return !outcome.ok && outcome.reason === "HTTP 429"
+}
+
+/** Dispatches the slot's workflow (file = `${slot.job}.yml`). Never throws. */
+export async function dispatchToGitHub(env, slot) {
+  if (!env.GH_DISPATCH_TOKEN) return { dispatched: false, reason: "GH_DISPATCH_TOKEN is not set" }
+  try {
+    const res = await fetch(`https://api.github.com/repos/${GH_REPO}/actions/workflows/${slot.job}.yml/dispatches`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${env.GH_DISPATCH_TOKEN}`,
+        accept: "application/vnd.github+json",
+        "x-github-api-version": "2022-11-28",
+        "user-agent": "two560-cron", // GitHub's API rejects requests without one
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ ref: "main", inputs: { via: "primary" } }),
+      signal: AbortSignal.timeout(GH_DISPATCH_TIMEOUT_MS),
+    })
+    if (res.status === 204) return { dispatched: true }
+    return { dispatched: false, reason: `GitHub ${res.status}: ${(await res.text()).slice(0, 120)}` }
+  } catch (err) {
+    return { dispatched: false, reason: `GitHub: no response (${(err && err.name) || "error"})` }
+  }
+}
+
+async function sendAlert(env, slot, outcome, handoff) {
+  const text = handoff && handoff.dispatched
+    ? `🟡 2560 ${slot.job}：Render 前端擋了 Cloudflare（${outcome.reason}），已改由 GitHub 直連 Render 補跑；它失敗會另外發 🔴。`
+    : `🔴 2560 ${slot.job} 失敗（CF cron）— ${outcome.reason}${outcome.detail ? `\n${outcome.detail}` : ""}` +
+      (handoff ? `\nGitHub 補跑也沒送出：${handoff.reason}` : "")
   if (!env.HEALTH_CHECK_BOT_TOKEN || !env.HEALTH_CHECK_CHAT_ID) {
     console.error(JSON.stringify({ cron: "alert-unsent", reason: "HEALTH_CHECK_* not set", text }))
     return
@@ -147,6 +186,9 @@ export async function runScheduled(controller, env, frontDoor, sleep = realSleep
   for (const slot of slots) {
     const outcome = await runJob(slot, env, frontDoor, sleep)
     console.log(JSON.stringify({ cron: "result", job: slot.job, ...outcome }))
-    if (!outcome.ok) await sendAlert(env, slot, outcome)
+    if (outcome.ok) continue
+    const handoff = isEdgeBlocked(outcome) ? await dispatchToGitHub(env, slot) : undefined
+    if (handoff) console.log(JSON.stringify({ cron: "handoff", job: slot.job, ...handoff }))
+    await sendAlert(env, slot, outcome, handoff)
   }
 }

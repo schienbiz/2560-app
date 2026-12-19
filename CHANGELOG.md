@@ -1,5 +1,27 @@
 # Changelog
 
+## [Unreleased] — front Worker: cron at :07/:37, 429 hand-off to GitHub
+
+Front Worker and the seven job workflows; the Render app is unchanged, so no version bump.
+Merging does not deploy the Worker: deploy it by hand, away from a cron slot.
+
+### Changed
+
+- **The cron fires at :07 and :37 instead of :00 and :30.** The Worker reaches Render from
+  the one IP every Worker shares (Cloudflare: `2a06:98c0:3600::103`), and Render's edge
+  answered with a 429 challenge on 2026-12-16 and 12-18 at 22:00Z — both backends at once.
+  Off the top of the hour is a guess at a quieter moment (unproven). Slots are picked from the
+  minute, so each job keeps its slot and runs 7 minutes later.
+- **A job turned away with a 429 is handed to its GitHub workflow with `via=primary`.** The
+  runner calls Render directly instead of through the Worker. Only a 429 (the app never
+  answers one, so the job did not run); a timeout or 5xx may have run it and is not handed
+  off. A 🟡 notice replaces the 🔴 alert when the hand-off was accepted; the workflow alerts
+  on its own if it fails. Needs the Worker secret `GH_DISPATCH_TOKEN` (fine-grained, Actions
+  read/write on this repo only); without it the 🔴 alert says so.
+- Each job workflow takes `via` = worker (default) | primary | standby. The URLs are fixed
+  in the workflow and must equal `cf-worker/wrangler.toml` (a test checks), so whoever can
+  dispatch cannot send `INTERNAL_SECRET` elsewhere.
+
 ## [Unreleased] — front Worker: fail over on an edge 429
 
 Front Worker only (`cf-worker/worker.js`); the Render app is unchanged, so no version bump.

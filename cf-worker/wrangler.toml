@@ -21,7 +21,10 @@ CRON_MODE = "live"
 # One trigger for all seven jobs; worker.js picks the job from the UTC slot.
 # Free plan: 5 cron triggers per account.
 [triggers]
-crons = ["*/30 * * * *"]
+# :07 and :37, not :00/:30: off the top-of-hour peak when every Worker in the world
+# reaches Render from the same shared IP (2026-12-16/18 22:00Z: 429 challenge).
+# cron.js picks the slot from the minute (<30 → :00), so the slots are unchanged.
+crons = ["7,37 * * * *"]
 
 # Workers Logs, so shadow-mode lines (lag, duplicate firings) can be read later
 # without keeping `wrangler tail` open.
