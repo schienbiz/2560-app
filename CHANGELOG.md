@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.10.0] — 2026-12-19
+
+### Changed
+
+- **AI voices: NVIDIA and OpenRouter out, Cloudflare Workers AI (Gemma 4 26B) in.** NVIDIA's
+  `nemotron-3-super` answered 410 (end of life). Its NVIDIA API Trial Terms also let NVIDIA use
+  prompts and outputs "to improve NVIDIA products and services, including AI models" (§3.3(iv))
+  and allow trial use only (§1.2), and OpenRouter's `gemma-4-31b-it:free` is served only by
+  Google AI Studio's unpaid tier — both against the owner's rule of no free tier that trains on
+  our data (2026-09-12). Workers AI does not train on customer content. The chain is now Groq
+  gpt-oss → Groq Qwen3 → Workers AI Gemma (thinking off), and the same three in parallel.
+  Needs `CF_ACCOUNT_ID` and `CF_AI_TOKEN` (a token with only the Workers AI permission); with
+  either missing the provider is skipped. `NVIDIA_API_KEY` / `OPENROUTER_API_KEY` are no longer
+  read.
+
 ## [Unreleased] — front Worker: fail over on an edge 429
 
 Front Worker only (`cf-worker/worker.js`); the Render app is unchanged, so no version bump.
