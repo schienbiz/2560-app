@@ -1,8 +1,8 @@
 /**
  * Shared AI service — multi-model provider chain.
  *
- * Sequential fallback (chat):    Groq gpt-oss → Groq Qwen3 → NVIDIA Nemotron → OpenRouter Gemma
- * Parallel gather (multiChat):   the same four, one answer per distinct model
+ * Sequential fallback (chat):    Groq gpt-oss → Groq Qwen3 → Workers AI Gemma
+ * Parallel gather (multiChat):   the same three, one answer per distinct model
  * (The registry in getProviders() is the source of truth; this line is a summary.)
  *
  * Set any combination in .env; at least one key must be present.
@@ -33,10 +33,16 @@ import { getMarket } from "../utils/strong-death.js"
 //
 // `params` is per MODEL, not per provider: qwen3.x needs reasoning_effort 'none'
 // or it returns its <think> block as the answer, while gpt-oss rejects 'none'
-// with a 400 and wants low|medium|high. Nemotron spends a 500-token budget on
-// thinking and returns empty content unless thinking is switched off.
-const NVIDIA_URL   = "https://integrate.api.nvidia.com/v1/chat/completions"
-const NVIDIA_MODEL = "nvidia/nemotron-3-super-120b-a12b"
+// with a 400 and wants low|medium|high. Gemma 4 spends the budget on thinking
+// and returns empty content unless thinking is switched off.
+//
+// 2026-12-19: NVIDIA and OpenRouter removed. nemotron-3-super answered 410 (EOL),
+// and the NVIDIA API Trial Terms (§3.3(iv)) let NVIDIA use prompts and outputs to
+// improve its AI models (§1.2: trial use only, not production) — against the
+// owner's rule of no free tier that trains on our data (2026-09-12). OpenRouter's
+// gemma-4-31b-it:free is served only through Google AI Studio's unpaid tier.
+// Replaced by Cloudflare Workers AI, which does not train on customer content:
+// a third architecture next to Groq's two, on its own key and rate limit.
 
 const GROQ_URL       = "https://api.groq.com/openai/v1/chat/completions"
 const GROQ_MODEL     = "openai/gpt-oss-120b"
@@ -44,16 +50,21 @@ const GROQ_QWEN_MODEL = "qwen/qwen3.8-27b"
 
 // Cerebras removed 2026-09-02 — every key on that account answers 402.
 
-const OPENROUTER_URL   = "https://openrouter.ai/api/v1/chat/completions"
-const OPENROUTER_MODEL = "google/gemma-4-31b-it:free"
-
-// No second OpenRouter gather voice: minimax-m3:free is gone, the free
-// nemotron-3-super is the same model as the NVIDIA entry (multiChat would
-// de-duplicate it away), and both gemma-4 sizes answered 429 on every call.
+// OpenAI-compatible endpoint; needs the account id in the path.
+const workersAiUrl = () =>
+  `https://api.cloudflare.com/client/v4/accounts/${process.env.CF_ACCOUNT_ID}/ai/v1/chat/completions`
+const WORKERS_AI_MODEL = "@cf/google/gemma-4-26b-a4b-it"
 
 const REASONING_LOW  = { reasoning_effort: "low" } as const
 const REASONING_NONE = { reasoning_effort: "none" } as const
 const THINKING_OFF   = { chat_template_kwargs: { enable_thinking: false } } as const
+
+// Per-call wait before giving up on a provider. Groq answers in 1–3 s, so 15 s
+// is generous. Workers AI Gemma, measured 2026-12-19 with the real system prompt
+// and max_tokens 1000 (thinking off): 15.8 / 9.3 / 10.4 s for ~500–630 tokens —
+// one of three would have been cut off at 15 s, and it is the last fallback.
+export const DEFAULT_TIMEOUT_MS    = 15_000
+export const WORKERS_AI_TIMEOUT_MS = 30_000
 
 const SYSTEM = `你是 2560戰法的交易助理。2560戰法是一套以 MA25（25日均線）和 MA60（60日均線）交叉為核心的趨勢策略：
 - 黃金交叉（MA25 由下往上穿越 MA60）= 買入訊號
@@ -89,12 +100,13 @@ async function callProvider(
   userMsg:      string,
   maxTokens:    number = 500,
   extraHeaders?: Record<string, string>,
-  params?:      Record<string, unknown>
+  params?:      Record<string, unknown>,
+  timeoutMs:    number = DEFAULT_TIMEOUT_MS
 ): Promise<string> {
   if (circuitIsOpen(label)) throw new Error(`[${label}] circuit open`)
 
   const controller = new AbortController()
-  const timeout    = setTimeout(() => controller.abort(), 15_000)
+  const timeout    = setTimeout(() => controller.abort(), timeoutMs)
 
   const res = await fetch(url, {
     method:  "POST",
@@ -152,6 +164,7 @@ interface Provider {
   gatherOnly?:  boolean  // if true: only used in multiChat (parallel), skipped in chat (sequential)
   extraHeaders?: Record<string, string>
   params?:      Record<string, unknown>  // per-MODEL body fields, e.g. reasoning_effort
+  timeoutMs?:   number                   // default DEFAULT_TIMEOUT_MS
 }
 
 function getProviders(): Provider[] {
@@ -170,21 +183,11 @@ function getProviders(): Provider[] {
       params: REASONING_NONE,
     },
     {
-      label: "NVIDIA", url: NVIDIA_URL, model: NVIDIA_MODEL,
-      key: () => process.env.NVIDIA_API_KEY,
+      label: "WorkersAI", url: workersAiUrl(), model: WORKERS_AI_MODEL,
+      // Both are needed: the token alone would call /accounts/undefined/… .
+      key: () => (process.env.CF_ACCOUNT_ID ? process.env.CF_AI_TOKEN : undefined),
       params: THINKING_OFF,
-    },
-    {
-      label: "OpenRouter", url: OPENROUTER_URL, model: OPENROUTER_MODEL,
-      key: () => process.env.OPENROUTER_API_KEY,
-      extraHeaders: {
-        "HTTP-Referer": process.env.APP_URL ?? "https://two560-app.onrender.com",
-        // ASCII only. HTTP header values are ByteStrings, so "2560戰法" made
-        // fetch() throw before a request was ever sent — meaning OpenRouter has
-        // never once succeeded since it was added in 1d13c38, and neither has the
-        // DeepSeek gather entry from 56b4347. Both looked like provider outages.
-        "X-Title":      "2560",
-      },
+      timeoutMs: WORKERS_AI_TIMEOUT_MS,
     },
   ].filter(p => !!p.key())
 }
@@ -213,7 +216,7 @@ export async function chat(userMsg: string): Promise<string> {
 
   for (const p of providers) {
     try {
-      return await callProvider(p.label, p.url, p.key()!, p.model, userMsg, 500, p.extraHeaders, p.params)
+      return await callProvider(p.label, p.url, p.key()!, p.model, userMsg, 500, p.extraHeaders, p.params, p.timeoutMs)
     } catch (err) {
       console.warn(`[ai] ${p.label} failed:`, (err as Error).message)
     }
@@ -239,7 +242,7 @@ export async function multiChat(userMsg: string, maxTokens = 1000): Promise<stri
   const providers = getProviders().filter(p => !seen.has(p.model) && seen.add(p.model))
   if (providers.length === 0) throw new Error("未設定 AI API 金鑰")
   if (providers.length === 1) {
-    return callProvider(providers[0].label, providers[0].url, providers[0].key()!, providers[0].model, userMsg, maxTokens, providers[0].extraHeaders, providers[0].params)
+    return callProvider(providers[0].label, providers[0].url, providers[0].key()!, providers[0].model, userMsg, maxTokens, providers[0].extraHeaders, providers[0].params, providers[0].timeoutMs)
   }
 
   // Gather phase: each provider gets a capped token budget to respond quickly.
@@ -250,7 +253,7 @@ export async function multiChat(userMsg: string, maxTokens = 1000): Promise<stri
   // captures whatever finishes within 13s without waiting for all to complete.
   const ok: { label: string; text: string }[] = []
   const tasks = providers.map(p =>
-    callProvider(p.label, p.url, p.key()!, p.model, userMsg, DRAFT_TOKENS, p.extraHeaders, p.params)
+    callProvider(p.label, p.url, p.key()!, p.model, userMsg, DRAFT_TOKENS, p.extraHeaders, p.params, p.timeoutMs)
       .then(text => { ok.push({ label: p.label, text }) })
       .catch(err  => { console.warn(`[ai] ${p.label} failed:`, (err as Error).message) })
   )
@@ -259,6 +262,11 @@ export async function multiChat(userMsg: string, maxTokens = 1000): Promise<stri
     Promise.allSettled(tasks),
     new Promise<void>(resolve => setTimeout(resolve, GATHER_MS)),
   ])
+  // Nobody answered within the window: wait for the calls still running (each
+  // ends at its own timeout) instead of failing. Without this, Groq failing fast
+  // plus Gemma taking 13–16 s (measured 2026-12-19) made /api/ai/analyze answer
+  // "all AI services failed" while Gemma was about to reply.
+  if (ok.length === 0) await Promise.allSettled(tasks)
 
   console.log(`[ai] multi: ${ok.map(r => r.label).join("+")} responded`)
 
@@ -288,7 +296,7 @@ ${perspectives}
       ?? providers.find(p => ok.find(r => r.label === p.label))
     )!
     const final = await callProvider(
-      `${synth.label}(synthesis)`, synth.url, synth.key()!, synth.model, synthPrompt, maxTokens, synth.extraHeaders, synth.params
+      `${synth.label}(synthesis)`, synth.url, synth.key()!, synth.model, synthPrompt, maxTokens, synth.extraHeaders, synth.params, synth.timeoutMs
     )
     console.log(`[ai] synthesis via ${synth.label}`)
     return final

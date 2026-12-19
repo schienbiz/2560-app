@@ -15,8 +15,7 @@ const calls: string[] = []
 beforeEach(() => {
   calls.length = 0
   vi.stubEnv("GROQ_API_KEY", "test")
-  vi.stubEnv("NVIDIA_API_KEY", "")
-  vi.stubEnv("OPENROUTER_API_KEY", "")
+  vi.stubEnv("CF_AI_TOKEN", "")
   vi.spyOn(console, "warn").mockImplementation(() => {})
   vi.stubGlobal("fetch", async (_url: string, init: { body: string }) => {
     const { model } = JSON.parse(init.body) as { model: string }
