@@ -15,7 +15,7 @@ import worker from "../cf-worker/worker.js"
 // @ts-expect-error — plain JS module deployed by wrangler
 import * as workerModule from "../cf-worker/worker.js"
 // @ts-expect-error — plain JS module bundled into the Worker
-import { CRON_SLOTS, slotsFor, cronMode, runJob as runJobRaw, cronWorstCaseMs, CRON_WALL_LIMIT_MS, WAKE_TRIES } from "../cf-worker/cron.js"
+import { CRON_SLOTS, slotsFor, cronMode, runJob as runJobRaw, cronWorstCaseMs, CRON_WALL_LIMIT_MS, WAKE_TRIES, GH_REPO, WAKE_TIMEOUT_MS, WAKE_GAP_MS, RETRY_GAP_MS, ALERT_TIMEOUT_MS, GH_DISPATCH_TIMEOUT_MS } from "../cf-worker/cron.js"
 
 type Slot = { at: string; days: string; job: string; path: string; timeoutMs: number; retries: number }
 const slot = (job: string) => (CRON_SLOTS as Slot[]).find(s => s.job === job)!
@@ -104,7 +104,7 @@ describe("slot table", () => {
     for (const f of readdirSync(dir)) {
       const y = readFileSync(join(dir, f), "utf8")
       // Only the URL actually called; comments in the files also mention /internal paths.
-      const path = y.match(/secrets\.APP_URL \}\}(\/internal\/[a-z-]+(?:\?market=[a-z,]+)?)/)
+      const path = y.match(/\$\{APP\}(\/internal\/[a-z-]+(?:\?market=[a-z,]+)?)/)
       if (!path) continue
       const slotNote = y.match(/cf-worker\/cron\.js slot (\d\d:\d\d) UTC (daily|Mon–Fri)/)
       expect(slotNote, `${f} names no cron.js slot`).not.toBeNull()
@@ -127,7 +127,7 @@ describe("hand-over from GitHub schedules (Phase 1)", () => {
   const workflows = readdirSync(dir).map(f => ({ f, y: readFileSync(join(dir, f), "utf8") }))
   // The `on:` key itself (2 spaces), not the word in a comment.
   const SCHEDULE = /^ {2}schedule:\s*$/m
-  const replaced = workflows.filter(w => /secrets\.APP_URL \}\}\/internal\//.test(w.y))
+  const replaced = workflows.filter(w => /\$\{APP\}\/internal\//.test(w.y))
   // Job level (4 spaces): skips the whole job. A step-level `if:` (8 spaces) would not.
   const SKIP = /\n {4}if: github\.event_name != 'schedule'\n/
   const mode = readFileSync(join(__dirname, "../cf-worker/wrangler.toml"), "utf8").match(/^CRON_MODE\s*=\s*"([^"]*)"/m)?.[1]
@@ -277,5 +277,101 @@ describe("live run", () => {
     expect(out.ok).toBe(true)
     expect(posts().map(h => h.host)).toEqual(["primary.example", "standby.example"])
     expect(posts()[1].secret).toBe("test-secret")
+  })
+})
+
+describe("trigger time: :07 and :37 (off the top-of-hour peak)", () => {
+  const toml = readFileSync(join(__dirname, "../cf-worker/wrangler.toml"), "utf8")
+  it("wrangler.toml fires at 7,37", () => {
+    expect(toml).toMatch(/^crons = \["7,37 \* \* \* \*"\]$/m)
+  })
+  it("a :07 / :37 firing runs the same slot as :00 / :30", () => {
+    for (const s of CRON_SLOTS as Slot[]) {
+      const [h, m] = s.at.split(":")
+      const fired = `2026-12-14T${h}:${m === "00" ? "07" : "37"}:31Z`
+      expect(slotsFor(Date.parse(fired)).map((x: Slot) => x.job), fired).toEqual([s.job])
+    }
+  })
+})
+
+describe("workflow via= (GitHub runner calls Render directly)", () => {
+  const toml = readFileSync(join(__dirname, "../cf-worker/wrangler.toml"), "utf8")
+  const tomlVar = (k: string) => toml.match(new RegExp(`^${k}\\s*=\\s*"([^"]+)"`, "m"))?.[1]
+  const dir = join(__dirname, "../.github/workflows")
+  const jobs = (CRON_SLOTS as Slot[]).map(s => ({ job: s.job, y: readFileSync(join(dir, `${s.job}.yml`), "utf8") }))
+  it("every job workflow maps via to wrangler.toml's backends and defaults to the Worker", () => {
+    const expected = `APP: \${{ inputs.via == 'primary' && '${tomlVar("BACKEND")}' || inputs.via == 'standby' && '${tomlVar("BACKEND_STANDBY")}' || secrets.APP_URL }}`
+    for (const { job, y } of jobs) {
+      expect(y, job).toContain(expected)
+      expect(y, job).toMatch(/options: \[worker, primary, standby\]\n\s+default: worker/)
+      expect(y, job).not.toMatch(/secrets\.APP_URL \}\}\//) // every call goes through ${APP}
+    }
+  })
+})
+
+describe("429 hand-off to GitHub", () => {
+  const challenge = () => new Response("<title>Just a moment...</title>", { status: 429 })
+  const DISPATCH = (job: string) => `/repos/${GH_REPO}/actions/workflows/${job}.yml/dispatches`
+  const gh = () => hits.filter(h => h.host === "api.github.com")
+  const live = { ...ENV, CRON_MODE: "live", GH_DISPATCH_TOKEN: "ghp_test" }
+  const run = (at: string, env: Record<string, string> = live) => {
+    vi.spyOn(console, "log").mockImplementation(() => {})
+    return worker.scheduled({ scheduledTime: Date.parse(at) }, env, {}, noSleep)
+  }
+
+  it("both backends answering a 429 challenge dispatches the workflow with via=primary and a 🟡 notice", async () => {
+    stubFetch(p => p.startsWith("/repos/") ? new Response(null, { status: 204 }) : p === "/health" ? json({ ok: true }) : challenge())
+    await run("2026-12-18T22:07:31Z")
+    expect(gh().map(h => `${h.method} ${h.path}`)).toEqual([`POST ${DISPATCH("scan-us")}`])
+    expect(JSON.parse(gh()[0].body)).toEqual({ ref: "main", inputs: { via: "primary" } })
+    expect(alerts()).toHaveLength(1)
+    const text = JSON.parse(alerts()[0].body).text
+    expect(text).toContain("🟡")
+    expect(text).toContain("scan-us")
+  })
+
+  it("a failed dispatch sends the 🔴 alert with GitHub's reason", async () => {
+    stubFetch(p => p.startsWith("/repos/") ? new Response("Bad credentials", { status: 401 }) : p === "/health" ? json({ ok: true }) : challenge())
+    await run("2026-12-17T00:37:31Z")
+    const text = JSON.parse(alerts()[0].body).text
+    expect(text).toContain("🔴 2560 remind 失敗")
+    expect(text).toContain("GitHub 401")
+  })
+
+  it("without GH_DISPATCH_TOKEN nothing is dispatched and the 🔴 alert says why", async () => {
+    stubFetch(p => p === "/health" ? json({ ok: true }) : challenge())
+    const { GH_DISPATCH_TOKEN: _t, ...noToken } = live
+    await run("2026-12-17T00:37:31Z", noToken)
+    expect(gh()).toEqual([])
+    expect(JSON.parse(alerts()[0].body).text).toContain("GH_DISPATCH_TOKEN is not set")
+  })
+
+  it("other failures (5xx, ok:false, no answer) are never handed off: the job may have run", async () => {
+    for (const answer of [() => new Response("bad", { status: 502 }), () => json({ ok: false }), () => { throw new TypeError("lost") }]) {
+      hits = []
+      stubFetch(p => p.startsWith("/repos/") ? new Response(null, { status: 204 }) : p === "/health" ? json({ ok: true }) : answer())
+      await run("2026-12-17T00:37:31Z")
+      expect(gh()).toEqual([])
+      expect(JSON.parse(alerts()[0].body).text).toContain("🔴")
+    }
+  })
+
+  it("a successful job dispatches nothing", async () => {
+    stubFetch(healthy)
+    await run("2026-12-17T00:37:31Z")
+    expect(gh()).toEqual([])
+    expect(alerts()).toEqual([])
+  })
+})
+
+describe("wall time with the hand-off", () => {
+  it("worst case counts wake, every attempt, the GitHub dispatch and the alert, and stays under 15 min", () => {
+    for (const sl of CRON_SLOTS as Slot[]) {
+      const sum = WAKE_TRIES * WAKE_TIMEOUT_MS + (WAKE_TRIES - 1) * WAKE_GAP_MS
+        + (sl.retries + 1) * sl.timeoutMs + sl.retries * RETRY_GAP_MS
+        + GH_DISPATCH_TIMEOUT_MS + ALERT_TIMEOUT_MS
+      expect(cronWorstCaseMs(sl), sl.job).toBe(sum)
+      expect(sum, sl.job).toBeLessThan(CRON_WALL_LIMIT_MS)
+    }
   })
 })
