@@ -142,9 +142,9 @@ describe("hand-over from GitHub schedules (Phase 1)", () => {
     }
   })
 
-  it("only backup and health check keep a GitHub schedule (pg_dump; an outside observer)", () => {
+  it("only backup, health check and the weekly AI check keep a GitHub schedule (none calls a job)", () => {
     const kept = workflows.filter(w => SCHEDULE.test(w.y)).map(w => w.f).sort()
-    expect(kept).toEqual(["backup.yml", "health-check.yml"])
+    expect(kept).toEqual(["ai-free-check.yml", "backup.yml", "health-check.yml"])
     for (const f of kept) expect(workflows.find(w => w.f === f)!.y, f).not.toMatch(SKIP)
   })
 
