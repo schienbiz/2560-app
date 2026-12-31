@@ -38,7 +38,7 @@ const NOW = Date.parse("2026-09-09T12:00:00Z")
 const d = (s: string) => new Date(`${s}T00:00:00.000Z`)
 
 const reminder = (over: Partial<Record<string, unknown>> = {}) => ({
-  id: "r1", user_id: "6308157099", platform: "telegram",
+  id: "r1", user_id: "1234567890", platform: "telegram",
   symbol: "MPC", asset_type: "stock", note: null,
   remind_date: d("2026-09-09"), sent: false, expired_at: null,
   ...over,

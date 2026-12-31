@@ -21,6 +21,7 @@
 
 import { getAdapter } from "../adapters/index.js"
 import { getCachedOHLCV, bulkInsertOHLCV } from "../cache.js"
+import { dropClosedDays } from "./closed-days.js"
 import { scoreStrongDeath } from "../engine/index.js"
 import type { StrongDeathResult } from "../engine/index.js"
 import type { OHLCV, AssetType } from "../engine/types.js"
@@ -70,7 +71,7 @@ export function marketIndexSymbol(market: MarketBucket): { symbol: string; asset
  */
 async function fetchDeepBarsUncached(symbol: string, assetType: AssetType, asOf: string): Promise<OHLCV[]> {
   const cached = await getCachedOHLCV(symbol, assetType, DEEP_DAYS).catch(() => null)
-  if (cached && cached.length >= DEEP_MIN_BARS && cached[cached.length - 1].date >= asOf) return cached
+  if (cached && cached.length >= DEEP_MIN_BARS && cached[cached.length - 1].date >= asOf) return dropClosedDays(symbol, cached)
 
   const { adapter } = getAdapter(symbol)
   const bars = await adapter.fetchOHLCV(symbol, DEEP_DAYS)
@@ -78,7 +79,7 @@ async function fetchDeepBarsUncached(symbol: string, assetType: AssetType, asOf:
   // latency (measured against production Neon) and would stall the scan's
   // notification path on cross-region deploys.
   if (bars.length > 0) await bulkInsertOHLCV(symbol, adapter.getSource(), bars).catch(() => {})
-  return bars
+  return dropClosedDays(symbol, bars)
 }
 
 // Promise-dedup memo: several death crosses in one scan (or several users

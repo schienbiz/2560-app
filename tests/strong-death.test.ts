@@ -125,14 +125,9 @@ describe("scoreStrongDeath", () => {
 // ─── formatStrongDeathLine ───────────────────────────────────────────────────
 
 describe("formatStrongDeathLine", () => {
-  it("5/5 → 強確認 headline; 83% claim only with backtested=true (MA25/60)", () => {
-    const r = scoreStrongDeath(allBearishCloses(), bearMarketCloses())
-    const backtested = formatStrongDeathLine(r, true)
-    expect(backtested).toContain("⚡ 強確認死叉 5/5")
-    expect(backtested).toContain("83%")
-    const custom = formatStrongDeathLine(r)   // custom MA pair: no unvalidated statistic
-    expect(custom).toContain("⚡ 強確認死叉 5/5")
-    expect(custom).not.toContain("83%")
+  it("5/5 → 強確認 headline, with no hit rate: the backtest figure was in-sample", () => {
+    const line = formatStrongDeathLine(scoreStrongDeath(allBearishCloses(), bearMarketCloses()))
+    expect(line).toBe("⚡ 強確認死叉 5/5 — 全因子空頭確認")
   })
 
   it("failed factors and missing data render together, ；-separated", () => {

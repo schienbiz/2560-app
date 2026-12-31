@@ -13,6 +13,7 @@ import { Hono } from "hono"
 import { getAdapter } from "../adapters/index.js"
 import { resolveSymbolForRead } from "../utils/symbol.js"
 import { getCachedOHLCV, upsertOHLCV } from "../cache.js"
+import { dropClosedDays } from "../utils/closed-days.js"
 import { computeMA } from "../engine/index.js"
 import { scoreSignal, hasSufficientBars } from "../engine/signal.js"
 import { computeSR } from "../engine/sr.js"
@@ -44,6 +45,7 @@ chartRouter.get("/chart/:symbol", async c => {
       await upsertOHLCV(normalizedSymbol, adapter.getSource(), ohlcv).catch(() => {})  // non-blocking
     }
 
+    ohlcv = await dropClosedDays(normalizedSymbol, ohlcv)
     const closes = ohlcv.map(b => b.close)
     const ma25   = computeMA(closes, fastPeriod)
     const ma60   = computeMA(closes, slowPeriod)
@@ -98,6 +100,7 @@ chartRouter.get("/signal/:symbol", async c => {
       await upsertOHLCV(normalizedSymbol, adapter.getSource(), ohlcv).catch(() => {})
     }
 
+    ohlcv = await dropClosedDays(normalizedSymbol, ohlcv)
     const closes = ohlcv.map(b => b.close)
     const ma25   = computeMA(closes, 25)
     const ma60   = computeMA(closes, 60)

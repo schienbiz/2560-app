@@ -15,6 +15,7 @@ import { db } from "../src/db.js"
 import { getAdapter } from "../src/adapters/index.js"
 import { computeMA, scoreSignal, hasSufficientBars, formatStrongDeathLine, FACTOR_COUNT } from "../src/engine/index.js"
 import { getOrFetchOHLCV, fetchDaysFor } from "../src/utils/ohlcv.js"
+import { dropClosedDays } from "../src/utils/closed-days.js"
 import { claimNotification, releaseNotification } from "../src/utils/notify-dedup.js"
 import { evaluateStrongDeath, getMarket } from "../src/utils/strong-death.js"
 import type { MarketBucket } from "../src/utils/strong-death.js"
@@ -178,6 +179,10 @@ export async function runScan(markets?: Market[]): Promise<ScanRunResult> {
     }
   }))
 
+  // On the closed day itself the symbols arrive in parallel, so the first ones
+  // had nothing to be compared with. Check again now that all of them are stored.
+  await Promise.all([...ohlcvMap].map(async ([sym, bars]) => ohlcvMap.set(sym, await dropClosedDays(sym, bars))))
+
   // ── Pre-fetch 2: Fear & Greed once for all crypto alerts (has 1h in-memory cache) ──
   const fearGreed = await fetchFearGreed().catch(() => null)
 
@@ -291,10 +296,7 @@ export async function runScan(markets?: Market[]): Promise<ScanRunResult> {
                   : Promise.resolve(null),
               ])
               const earnLine = earnings ? earningsLine(earnings, usEasternDate()) : null
-              // 83% precision claim only for the backtested MA25/60 configuration
-              const strongLine = strongDeath
-                ? formatStrongDeathLine(strongDeath, fastPeriod === 25 && slowPeriod === 60)
-                : null
+              const strongLine = strongDeath ? formatStrongDeathLine(strongDeath) : null
 
               // RSI + MACD summary line
               const rsiStr  = rsi != null      ? `RSI ${rsi.toFixed(1)}` : null

@@ -6,7 +6,7 @@
  * the very first morning digest under it reported failed=2 of 6. Reading the
  * live backend's own log identified both:
  *
- *   6308157099 (telegram)  403 Forbidden: bot was blocked by the user
+ *   one user   (telegram)  403 Forbidden: bot was blocked by the user
  *   dev-user   (line)      400 The property, 'to', in the request body is invalid
  *
  * Both are permanent. Left alone they would fail the digest EVERY day — a

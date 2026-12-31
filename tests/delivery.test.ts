@@ -4,7 +4,7 @@
  * The first morning digest after push failures became visible (v1.7.0) reported
  * failed=2 of 6. The live backend's own log named both:
  *
- *   6308157099 (telegram)  403 Forbidden: bot was blocked by the user
+ *   one user   (telegram)  403 Forbidden: bot was blocked by the user
  *   dev-user   (line)      400 The property, 'to', in the request body is invalid
  *
  * Both permanent — so without this classification the digest would fail EVERY
@@ -41,12 +41,12 @@ describe("isAddressable", () => {
   })
 
   it("rejects a Telegram numeric id used as a LINE id, and vice versa", () => {
-    expect(isAddressable("line", "6308157099")).toBe(false)
+    expect(isAddressable("line", "1234567890")).toBe(false)
     expect(isAddressable("telegram", "U54c92d13eacc71c343aa031bf1fabf8f")).toBe(false)
   })
 
   it("accepts Telegram ids, including the negative ones groups use", () => {
-    expect(isAddressable("telegram", "6308157099")).toBe(true)
+    expect(isAddressable("telegram", "1234567890")).toBe(true)
     expect(isAddressable("telegram", "-1001234567890")).toBe(true)
   })
 
@@ -93,7 +93,7 @@ describe("isPermanentDeliveryFailure", () => {
 
 describe("maskRecipient", () => {
   it("keeps the ends so a log line is traceable without publishing the id", () => {
-    expect(maskRecipient("6308157099")).toBe("6308…7099")
+    expect(maskRecipient("1234567890")).toBe("1234…7890")
   })
   it("leaves a short label alone", () => {
     expect(maskRecipient("dev-user")).toBe("dev-user")
@@ -107,7 +107,7 @@ describe("deactivateRecipient", () => {
     findMany.mockResolvedValue([{ id: "w1" }, { id: "w2" }])
     updateMany.mockResolvedValue({ count: 2 })
 
-    expect(await deactivateRecipient("6308157099", "telegram", "blocked")).toBe(2)
+    expect(await deactivateRecipient("1234567890", "telegram", "blocked")).toBe(2)
 
     const arg = updateMany.mock.calls[0][0]
     expect(arg.data).toEqual({ active: false })          // reversible, not a delete
@@ -117,8 +117,8 @@ describe("deactivateRecipient", () => {
 
   it("scopes to the platform, so a shared id cannot switch off the wrong channel", async () => {
     findMany.mockResolvedValue([])
-    expect(await deactivateRecipient("6308157099", "telegram", "blocked")).toBe(0)
-    expect(findMany.mock.calls[0][0].where).toEqual({ user_id: "6308157099", platform: "telegram" })
+    expect(await deactivateRecipient("1234567890", "telegram", "blocked")).toBe(0)
+    expect(findMany.mock.calls[0][0].where).toEqual({ user_id: "1234567890", platform: "telegram" })
     expect(updateMany).not.toHaveBeenCalled()             // no rows → no query
   })
 })
