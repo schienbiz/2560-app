@@ -807,7 +807,8 @@ function taipeiToday() {
 }
 
 function openAddTradeSheet(symbol, data) {
-  const latestClose = data.ohlcv?.at(-1)?.close ?? "";
+  const latest      = data.ohlcv?.at(-1);
+  const latestClose = latest?.close ?? "";
   const today = taipeiToday();
 
   openSheet(`
@@ -819,7 +820,7 @@ function openAddTradeSheet(symbol, data) {
       </select>
     </div>
     <div class="field"><label>進場日期</label><input type="date" id="trade-entry-date" value="${today}" /></div>
-    <div class="field"><label>進場價格</label><input type="number" id="trade-entry-price" value="${latestClose}" step="any" /></div>
+    <div class="field"><label>進場價格${latest ? `（預填 ${latest.date.slice(5).replace("-", "/")} 收盤價，請改成實際成交價）` : ""}</label><input type="number" id="trade-entry-price" value="${latestClose}" step="any" /></div>
     <div class="field"><label>數量（股數 / 顆）</label><input type="number" id="trade-quantity" placeholder="選填" step="any" /></div>
     <div class="field"><label>備註</label><textarea id="trade-notes" rows="2" placeholder="訊號觸發原因、筆記…"></textarea></div>
     <button class="btn primary full" id="trade-confirm-btn">確認記錄</button>

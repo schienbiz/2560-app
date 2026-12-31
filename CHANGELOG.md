@@ -1,5 +1,25 @@
 # Changelog
 
+## [Unreleased] — a running session's price is not a close
+
+### Fixed
+
+- **Stock signals no longer read the price of a session still being traded.** Yahoo returns today's
+  candle from the opening bell with the latest trade as its close. Opening a chart mid-session stored
+  that price and scored crosses and proximity on it. Five such closes were still stored on 2026-12-31,
+  up to 2.9% from the real one. The adapter now returns a stock's day only once its session is over:
+  a trade at the bell, or 30 minutes past it. Crypto already worked this way.
+- **Cached prices expire when a market closes** (06:00, 08:30, 20:30, 21:30 UTC) instead of only at
+  05:30 UTC. Otherwise a chart opened mid-session would have handed the scan after the bell a series
+  ending yesterday.
+
+### Changed
+
+- During market hours the chart ends at the previous close. The dashboard still shows the live price.
+- The trade form says which day's close it has filled in as the entry price.
+
+Closes already stored are not rewritten.
+
 ## [Unreleased] — signal alerts: not lost when cut off, not doubled when the answer is lost
 
 Adds one nullable column, `SignalNotification.pending_since`, applied by the Render build.
