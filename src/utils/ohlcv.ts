@@ -1,4 +1,5 @@
 import { getCachedOHLCV, upsertOHLCV, isCacheStale } from "../cache.js"
+import { dropClosedDays } from "./closed-days.js"
 import type { MarketAdapter } from "../adapters/interface.js"
 import type { OHLCV, AssetType } from "../engine/types.js"
 
@@ -45,6 +46,8 @@ export function clearOhlcvMemo(): void { _mem.clear() }
  * Returns `days` calendar days of OHLCV for `symbol`.
  * Read order: in-process memory → DB cache → adapter fetch.
  * Writes back to both DB and memory so subsequent calls are served from memory.
+ * Both caches keep the raw bars; market-closed days are dropped on the way out,
+ * so freshness is still judged on the newest bar the source actually returned.
  */
 export async function getOrFetchOHLCV(
   symbol: string,
@@ -54,18 +57,18 @@ export async function getOrFetchOHLCV(
 ): Promise<OHLCV[]> {
   const key = _memKey(symbol, assetType, days)
   const hit = _mem.get(key)
-  if (hit && !isCacheStale(hit.latestBarDate, hit.fetchedAt, assetType)) return hit.data
+  if (hit && !isCacheStale(hit.latestBarDate, hit.fetchedAt, assetType)) return dropClosedDays(symbol, hit.data)
 
   const cached = await getCachedOHLCV(symbol, assetType, days)
   if (cached) {
     _remember(key, cached)
-    return cached
+    return dropClosedDays(symbol, cached)
   }
 
   const fresh = await adapter.fetchOHLCV(symbol, days)
   await upsertOHLCV(symbol, adapter.getSource(), fresh).catch(() => {})
   _remember(key, fresh)
-  return fresh
+  return dropClosedDays(symbol, fresh)
 }
 
 /**

@@ -1,5 +1,25 @@
 # Changelog
 
+## [Unreleased] — Taiwan closed days, and no hit rate on 強確認死叉
+
+### Fixed
+
+- **A day the Taiwan market never opened no longer counts as a trading day.** On unscheduled
+  closures (2026-07-10, 2026-10-23; checked against TWSE's calendar) Yahoo still returned a bar:
+  previous close, volume 0. The extra bar shifted every moving average after it, which produced a
+  2330.TW golden cross on 2026-09-07 that never happened and dated 2308.TW's death cross 10-30
+  instead of 11-02. A day is now ignored when at least two Taiwan symbols are flat with no volume
+  and none traded. One quiet stock is not enough: 8937.TWO really had no trades on some open days.
+  Applied when prices are read (scan, chart, backtest, AI, morning summary, outcomes), so no
+  database change is needed. Signals and outcomes already stored are not rewritten.
+
+### Removed
+
+- **「回測5日精準度83%」 is gone from the alert, the help page and the manual.** It was 19 of 23
+  crosses in the same sample the five conditions were chosen on, and no live 5/5 had been recorded
+  to check it against. The help page also said accuracy rose steadily with the factor count; it did
+  not (47% → 40%). The count (X/5) is still shown.
+
 ## [Unreleased] — front Worker: cron at :07/:37, 429 hand-off to GitHub
 
 Front Worker and the seven job workflows; the Render app is unchanged, so no version bump.
@@ -341,7 +361,7 @@ visible at all.
 
   | recipient | error | why |
   |---|---|---|
-  | `6308157099` (telegram) | `403 Forbidden: bot was blocked by the user` | the user blocked the bot |
+  | one user (telegram) | `403 Forbidden: bot was blocked by the user` | the user blocked the bot |
   | `dev-user` (line) | `400 The property, 'to', in the request body is invalid` | not a LINE id at all |
 
   `dev-user` is the identity `src/auth.ts` hands out for the `Bearer dev` development backdoor.

@@ -44,9 +44,8 @@ const BAND_LO = 0.7, BAND_HI = 1.3
  * cannot be reached is a gate that never rings.
  *
  * So the re-trigger is a date, OR the event that would actually change
- * something: the first strong-death 5/5 ever firing. That is the moment the
- * 「回測5日精準度83%」 line gets sent to a user for the first time, quoting a
- * number with zero live samples behind it.
+ * something: the first strong-death 5/5 ever firing, the first live observation
+ * of the tier the backtest rated highest.
  */
 const RETRIGGER_DATE = new Date("2026-12-15T00:00:00Z")
 

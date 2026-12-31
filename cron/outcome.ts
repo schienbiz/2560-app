@@ -24,6 +24,7 @@ import { getAdapter } from "../src/adapters/index.js"
 import { bulkInsertOHLCV } from "../src/cache.js"
 import { getMarket, marketIndexSymbol } from "../src/utils/strong-death.js"
 import type { MarketBucket } from "../src/utils/strong-death.js"
+import { dropClosedDays } from "../src/utils/closed-days.js"
 import { addDays, benchmarkBase, windowReturns, WINDOW_END_CAL_DAYS,
          ELIGIBLE_AGE_DAYS, STALE_AGE_DAYS } from "../src/utils/outcome-math.js"
 
@@ -116,11 +117,11 @@ export async function runOutcome(): Promise<OutcomeRunResult> {
         const windowEnd  = addDays(signalDate, WINDOW_END_CAL_DAYS)
         const idx        = marketIndexSymbol(getMarket(entry.asset_type, entry.symbol))
 
-        const barsInWindow = (symbol: string) => db.ohlcvCache.findMany({
+        const barsInWindow = async (symbol: string) => dropClosedDays(symbol, await db.ohlcvCache.findMany({
           where: { symbol, date: { gte: signalDate, lte: windowEnd } },
           orderBy: { date: "asc" },
-          select: { date: true, close: true },
-        })
+          select: { date: true, open: true, high: true, low: true, close: true, volume: true },
+        }))
         const [priceRows, idxRows] = await Promise.all([
           barsInWindow(entry.symbol),
           barsInWindow(idx.symbol),

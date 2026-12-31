@@ -12,6 +12,7 @@
  */
 
 import { db } from "./db.js"
+import { dropClosedDays } from "./utils/closed-days.js"
 import type { OHLCV, AssetType } from "./engine/types.js"
 
 /**
@@ -150,7 +151,7 @@ export async function getCachedOHLCVByBarAge(
   const rows = await readCachedRows(symbol, days)
   if (!rows) return null
   if (isBarTooOld(rows[rows.length - 1].date, maxBarAgeDays)) return null
-  return toBars(rows, days)
+  return dropClosedDays(symbol, toBars(rows, days))
 }
 
 /**

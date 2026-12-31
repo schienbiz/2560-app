@@ -1,12 +1,11 @@
 /**
  * Strong-confirmation death cross scoring (5-factor 強確認死叉).
  *
- * Backtested 2026-07-08 on 16 symbols × ~9y of daily bars (577 crosses,
- * time-split validated train <2024 / test ≥2024): death crosses where all
- * five bearish factors confirm showed ~83% 5-day precision (n=23, Wilson
- * 95% LB 63%); ≥4 factors → 72% overall, 78% in the test period. Precision
- * rises monotonically with factor count (36→47→40→62→66→83%), which is why
- * the count itself is surfaced, not just the 5/5 label.
+ * The factors were chosen in a 2026-07-08 study of 16 symbols × ~9y (577
+ * crosses). In that SAME sample 19 of 23 crosses with all five factors fell
+ * within 5 days (Wilson 95% 63–93%). That is not a forecast: the conditions were
+ * settled on the data that scored them, and no live 5/5 had been recorded by
+ * 2026-12-31. So users are shown the factor count, never a hit rate.
  *
  * The five factors, all evaluated at the death-cross bar on settled closes:
  *   vegas  — Vegas tunnel bearish alignment: EMA144 < EMA169
@@ -118,20 +117,14 @@ export const FACTOR_COUNT = Object.keys(STRONG_DEATH_LABELS).length
 
 /**
  * Notification line for a death cross.
- *   5/5           → ⚡ 強確認死叉 5/5 — 全因子空頭確認（回測5日精準度83%）
+ *   5/5           → ⚡ 強確認死叉 5/5 — 全因子空頭確認
  *   partial       → 死叉確認 3/5（未過：大盤走弱、RSI偏弱）
  *   missing data  → appends 「資料不足N項」 so a low count isn't mistaken for
  *                   factors actually failing
- *
- * The 83% backtest claim was measured on MA25/60 crosses only, so it is only
- * emitted when `backtested` is true (caller confirms the alert uses the
- * backtested MA pair). Custom-period alerts get the tier label without the
- * unvalidated statistic.
  */
-export function formatStrongDeathLine(r: StrongDeathResult, backtested = false): string {
+export function formatStrongDeathLine(r: StrongDeathResult): string {
   if (r.isStrong) {
-    const stat = backtested ? "（回測5日精準度83%）" : ""
-    return `⚡ 強確認死叉 ${FACTOR_COUNT}/${FACTOR_COUNT} — 全因子空頭確認${stat}`
+    return `⚡ 強確認死叉 ${FACTOR_COUNT}/${FACTOR_COUNT} — 全因子空頭確認`
   }
 
   const failed = (Object.keys(r.factors) as (keyof StrongDeathFactors)[])

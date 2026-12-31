@@ -75,6 +75,9 @@ vi.mock("../src/utils/ohlcv.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../src/utils/ohlcv.js")>()
   return { ...actual, getOrFetchOHLCV: (...a: unknown[]) => adapterFetch(...a) }
 })
+/** Real behaviour is covered in closed-days.test.ts; here only WHEN the scan asks matters. */
+const closedDayCheck = vi.fn()
+vi.mock("../src/utils/closed-days.js", () => ({ dropClosedDays: (...a: unknown[]) => closedDayCheck(...a) }))
 vi.mock("../src/utils/notify-dedup.js", () => ({
   claimNotification:   (...a: unknown[]) => claim(...a),
   releaseNotification: (...a: unknown[]) => release(...a),
@@ -156,6 +159,7 @@ describe("runScan", () => {
   let ledger: Set<string>
 
   beforeEach(() => {
+  closedDayCheck.mockReset(); closedDayCheck.mockImplementation(async (_s: string, bars: unknown) => bars)
     vi.clearAllMocks()
     ledger = new Set()
     deactivateFor.clear()
@@ -241,6 +245,19 @@ describe("runScan", () => {
       expect(action).toBeGreaterThanOrEqual(0)
       expect(earn).toBe(action + 1)
     })
+  })
+
+  it("re-checks for a closed day once every symbol is in, and scans what is left", async () => {
+    findAlerts.mockResolvedValue([alertFor("U1", "line", "2330.TW"), alertFor("U1", "line", "2308.TW")])
+    let fetched = 0
+    adapterFetch.mockImplementation(async () => { await new Promise(r => setTimeout(r, fetched * 5)); fetched++; return crossingSeries() })
+    closedDayCheck.mockImplementation(async (_s: string, bars: unknown[]) => {
+      expect(fetched).toBe(2)
+      return bars.slice(0, -1)            // the crossing bar was the closed day
+    })
+    const r = await runScan()
+    expect(closedDayCheck).toHaveBeenCalledTimes(2)
+    expect(r.notified).toBe(0)
   })
 
   it("detects the cross on the last bar (fixture sanity — otherwise these tests prove nothing)", async () => {
