@@ -42,10 +42,10 @@ function isUniqueViolation(err: unknown): boolean {
 
 /**
  * How long a sender may hold a claim before it is presumed dead. Must exceed the
- * longest push in cron/notify.ts (LINE: two 10s attempts and a 1s pause). Short
- * enough that a same-day re-run can usually pick the alert up.
+ * longest push in cron/notify.ts (LINE: two 10s attempts and a 1s pause). A run
+ * that meets a live claim waits it out, so keep it short.
  */
-export const CLAIM_LEASE_MS = 60_000
+export const CLAIM_LEASE_MS = 30_000
 
 export type Claim =
   | { kind: "new" }
@@ -61,13 +61,16 @@ const uniqueKey = (key: NotificationKey) => ({
 })
 
 /**
- * Is there nothing left to do for this notification? Lets a run skip composing
- * (an AI call) for alerts already sent. Only a shortcut: the claim decides.
+ * Where a notification stands: "open" (nobody has it), "settled" (delivered), or
+ * the milliseconds until its current sender is presumed dead. The claim decides;
+ * this only saves composing (an AI call) for alerts already sent.
  */
-export async function isHandled(key: NotificationKey): Promise<boolean> {
+export async function notificationState(key: NotificationKey): Promise<"open" | "settled" | number> {
   const row = await db.signalNotification.findFirst({ where: uniqueKey(key), select: { pending_since: true } })
-  return row !== null &&
-    (row.pending_since === null || row.pending_since.getTime() > Date.now() - CLAIM_LEASE_MS)
+  if (!row) return "open"
+  if (!row.pending_since) return "settled"
+  const left = row.pending_since.getTime() + CLAIM_LEASE_MS - Date.now()
+  return left > 0 ? left : "open"
 }
 
 /**

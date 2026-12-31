@@ -81,7 +81,7 @@ const closedDayCheck = vi.fn()
 vi.mock("../src/utils/closed-days.js", () => ({ dropClosedDays: (...a: unknown[]) => closedDayCheck(...a) }))
 vi.mock("../src/utils/notify-dedup.js", () => ({
   // send-once.test.ts covers the shortcut and the unknown-result path for real.
-  isHandled:           async () => false,
+  notificationState:   async () => "open",
   claimNotification:   async (...a: unknown[]) => (await claim(...a)) ? { kind: "new" } : null,
   confirmNotification: (...a: unknown[]) => confirm(...a),
   markUnconfirmed:     async () => undefined,

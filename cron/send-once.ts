@@ -15,7 +15,7 @@ import { createHash } from "node:crypto"
 import { deliver } from "./notify.js"
 import { UncertainDeliveryError } from "../src/utils/delivery.js"
 import {
-  isHandled, claimNotification, confirmNotification, markUnconfirmed, releaseNotification,
+  notificationState, claimNotification, confirmNotification, markUnconfirmed, releaseNotification,
 } from "../src/utils/notify-dedup.js"
 import type { NotificationKey, Claim } from "../src/utils/notify-dedup.js"
 
@@ -36,12 +36,23 @@ function mayBeDuplicate(claim: Claim, platform: NotificationKey["platform"]): bo
   return platform !== "line" || Date.now() - claim.firstTriedAt.getTime() > LINE_KEY_VALID_MS
 }
 
-/** "skipped" = already delivered, or being delivered by another run right now. */
+/**
+ * "skipped" = already delivered, or another run is delivering it.
+ *
+ * A claim someone else holds is waited out (at most CLAIM_LEASE_MS) rather than
+ * skipped: the scheduler retries a dead scan after 20 seconds, and that retry is
+ * the only later run that looks at the same bar for 接近/離開進場區.
+ */
 export async function sendOnce(
   key: NotificationKey,
   compose: () => Promise<string> | string,
 ): Promise<"sent" | "deactivated" | "skipped"> {
-  if (await isHandled(key)) return "skipped"
+  let state = await notificationState(key)
+  if (typeof state === "number") {
+    await new Promise(r => setTimeout(r, state as number))
+    state = await notificationState(key)
+  }
+  if (state !== "open") return "skipped"
   const message = await compose()
 
   const claim = await claimNotification(key)

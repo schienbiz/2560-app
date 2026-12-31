@@ -9,9 +9,9 @@ Existing rows need no change and are never sent again.
 
 - **An alert cut off mid-send is no longer lost.** The row that means "sent" was written before
   sending, so a restart in between silenced that alert for good. The message is now composed first,
-  and the row stays pending until the platform accepts it. A claim left pending for 60 seconds is
-  taken over by the next run that still sees the signal: crosses are looked for on the last two
-  bars, 接近/離開進場區 only on the latest one.
+  and the row stays pending until the platform accepts it. A claim left pending for 30 seconds is
+  taken over by the next run that still sees the signal, and a run that meets a fresh one waits for
+  it, so the scheduler's own retry (20 seconds after a failed scan) picks it up.
 - **A lost answer no longer sends a LINE message twice.** Signal alerts and reminders carry LINE's
   retry key, so LINE delivers one message per key for 24 hours. An unanswered push is repeated once
   in the same run.

@@ -41,7 +41,7 @@ vi.mock("../src/db.js", () => ({
 }))
 
 import { sendOnce, retryKeyFor, MAYBE_DUPLICATE } from "../cron/send-once.js"
-import { claimNotification, CLAIM_LEASE_MS } from "../src/utils/notify-dedup.js"
+import { claimNotification, confirmNotification, CLAIM_LEASE_MS } from "../src/utils/notify-dedup.js"
 import type { NotificationKey } from "../src/utils/notify-dedup.js"
 
 const LINE_USER = "U" + "0".repeat(32)
@@ -56,9 +56,9 @@ let script: Step[] = []
 function lostAnswer() { return Object.assign(new Error("timed out"), { name: "TimeoutError" }) }
 function refused() { return Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } }) }
 
-const run = async <T>(p: Promise<T>): Promise<T> => {
+const run = async <T>(p: Promise<T>, ms = 5_000): Promise<T> => {
   p.catch(() => undefined)
-  await vi.advanceTimersByTimeAsync(5_000)
+  await vi.advanceTimersByTimeAsync(ms)
   return p
 }
 const row = () => [...rows.values()][0]
@@ -97,14 +97,26 @@ describe("sendOnce", () => {
     expect(await run(sendOnce(key("telegram"), compose))).toBe("sent")
   })
 
-  it("a run killed while sending: left alone during the lease, then sent with a warning", async () => {
+  it("a run killed while sending: the scheduler's retry 20s later waits, then sends with a warning", async () => {
     await claimNotification(key("telegram"))          // …and the process dies here
-    expect(await run(sendOnce(key("telegram"), compose))).toBe("skipped")
-    vi.setSystemTime(Date.now() + CLAIM_LEASE_MS)
-    expect(await run(sendOnce(key("telegram"), compose))).toBe("sent")
+    vi.setSystemTime(Date.now() + 20_000)
+    const retry = sendOnce(key("telegram"), compose)
+    await vi.advanceTimersByTimeAsync(CLAIM_LEASE_MS - 20_000 - 1_000)
+    expect(sent).toHaveLength(0)                      // the other sender could still be alive
+    expect(await run(retry)).toBe("sent")
     expect(sent).toHaveLength(1)
     expect(sent[0].text).toBe(`${MAYBE_DUPLICATE}\n訊號`)
     expect(row().pending_since).toBeNull()
+  })
+
+  it("a run that meets a slow but living sender waits, sees it delivered, and stays quiet", async () => {
+    await claimNotification(key("telegram"))
+    const second = sendOnce(key("telegram"), compose)
+    await vi.advanceTimersByTimeAsync(10_000)
+    await confirmNotification(key("telegram"))
+    expect(await run(second, CLAIM_LEASE_MS)).toBe("skipped")
+    expect(compose).not.toHaveBeenCalled()
+    expect(sent).toHaveLength(0)
   })
 
   it("two runs taking over the same dead claim: exactly one sends", async () => {
