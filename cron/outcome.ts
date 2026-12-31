@@ -4,17 +4,20 @@
  * The raw-vs-benchmark split is what lets signal stats separate "the signal
  * worked" from "the whole market moved".
  *
- * Runs once daily and revisits rows until they are complete. The previous
- * one-shot design keyed eligibility on `outcome_computed_at: null` and ran at
- * +10 calendar days — when only the 5d window had matured — so outcome_10d and
- * outcome_20d stayed null forever. Eligibility is now data-driven: any row
- * aged between ELIGIBLE_AGE_DAYS and STALE_AGE_DAYS whose 20d outcome or 20d
- * benchmark is still null gets (re)processed; each pass fills only fields that
- * are still null and never overwrites a stored value. Rows older than
- * STALE_AGE_DAYS keep whatever they have — a delisted symbol (or an index
- * window the cache never covered) would otherwise be re-scanned daily forever.
+ * Runs once daily over every cross aged ELIGIBLE_AGE_DAYS to STALE_AGE_DAYS, and
+ * recomputes all of it from one fresh download per symbol. Stored values used to
+ * be final, so a wrong price stayed wrong: 7 of the 118 stored results on
+ * 2026-12-31 rested on a mid-session price (HOOD 04-30, LEU 05-07, PYPL 11-04).
  *
- * `outcome_computed_at` now means "last computation attempt"; its only readers
+ * The starting price comes from that same download, not from `close_price`. After
+ * a stock split Yahoo restates its whole history while `close_price` stays as it
+ * was, and dividing one by the other reports a crash that never happened.
+ * `close_price` itself is left alone: it is what the alert said.
+ *
+ * When a symbol cannot be downloaded, the cache may fill empty fields but never
+ * replaces a stored one. Past STALE_AGE_DAYS a row keeps what it has.
+ *
+ * `outcome_computed_at` means "last time this row was written"; its only readers
  * (routes/signals.ts, routes/ai.ts) use it as a has-outcomes `{ not: null }`
  * filter, which is unaffected.
  */
@@ -25,7 +28,8 @@ import { bulkInsertOHLCV } from "../src/cache.js"
 import { getMarket, marketIndexSymbol } from "../src/utils/strong-death.js"
 import type { MarketBucket } from "../src/utils/strong-death.js"
 import { dropClosedDays } from "../src/utils/closed-days.js"
-import { addDays, benchmarkBase, windowReturns, WINDOW_END_CAL_DAYS,
+import type { OHLCV } from "../src/engine/types.js"
+import { addDays, benchmarkBase, windowReturns, closeOnSignalDay, settleOutcome, WINDOW_END_CAL_DAYS,
          ELIGIBLE_AGE_DAYS, STALE_AGE_DAYS } from "../src/utils/outcome-math.js"
 
 // ELIGIBLE_AGE_DAYS / STALE_AGE_DAYS now live in outcome-math.ts, so the
@@ -35,7 +39,7 @@ import { addDays, benchmarkBase, windowReturns, WINDOW_END_CAL_DAYS,
 /** Buckets whose index series this cron is responsible for keeping current. */
 const BENCHMARK_BUCKETS: MarketBucket[] = ["tw", "us", "crypto"]
 /** Deep enough to cover the whole eligibility window plus its +33d horizon. */
-const INDEX_HISTORY_DAYS = STALE_AGE_DAYS + WINDOW_END_CAL_DAYS + 47   // 200
+const HISTORY_DAYS = STALE_AGE_DAYS + WINDOW_END_CAL_DAYS + 47   // 200
 
 /**
  * Pull current bars for BTCUSDT / SPY / 0050.TW into the cache.
@@ -56,18 +60,19 @@ const INDEX_HISTORY_DAYS = STALE_AGE_DAYS + WINDOW_END_CAL_DAYS + 47   // 200
  * stop the fill loop, so failures are reported and the pass continues on
  * whatever the cache already holds.
  */
-async function refreshBenchmarkIndexes(): Promise<string[]> {
+async function refreshBenchmarkIndexes(fresh: Map<string, OHLCV[]>): Promise<string[]> {
   const failed: string[] = []
   await Promise.allSettled(BENCHMARK_BUCKETS.map(async bucket => {
     const { symbol } = marketIndexSymbol(bucket)
     try {
       const { adapter } = getAdapter(symbol)
-      const bars = await adapter.fetchOHLCV(symbol, INDEX_HISTORY_DAYS)
+      const bars = await adapter.fetchOHLCV(symbol, HISTORY_DAYS)
       if (bars.length === 0) {
         failed.push(symbol)
         console.warn(`  ⚠ index ${symbol}: no bars returned`)
         return
       }
+      fresh.set(symbol, bars)
       await bulkInsertOHLCV(symbol, adapter.getSource(), bars)
       console.log(`  ↻ index ${symbol}: ${bars.length} bars through ${bars[bars.length - 1].date}`)
     } catch (err) {
@@ -78,11 +83,37 @@ async function refreshBenchmarkIndexes(): Promise<string[]> {
   return failed
 }
 
+/** Yahoo times out when every symbol is requested at once. */
+const FETCH_CONCURRENCY = 3
+
+/** Download each symbol not already in `fresh`; returns those that could not be. */
+async function fetchSymbols(symbols: string[], fresh: Map<string, OHLCV[]>): Promise<string[]> {
+  const queue  = [...new Set(symbols)].filter(s => !fresh.has(s))
+  const failed: string[] = []
+  await Promise.all(Array.from({ length: FETCH_CONCURRENCY }, async () => {
+    for (let symbol = queue.shift(); symbol !== undefined; symbol = queue.shift()) {
+      try {
+        const bars = await getAdapter(symbol).adapter.fetchOHLCV(symbol, HISTORY_DAYS)
+        if (bars.length > 0) fresh.set(symbol, bars)
+        else failed.push(symbol)
+      } catch (err) {
+        failed.push(symbol)
+        console.warn(`  ⚠ ${symbol}: no fresh prices, using the cache:`, (err as Error).message)
+      }
+    }
+  }))
+  return failed
+}
+
 export interface OutcomeRunResult {
   /** Rows the eligibility query returned this pass. */
   pending: number
   /** Rows whose recomputation threw. */
   failed: number
+  /** Stored values replaced because fresh prices disagreed. */
+  corrected: number
+  /** Symbols priced from the cache this pass. Not a failure: a delisted one stays here. */
+  symbolFetchFailed: string[]
   /** Index symbols that could not be refreshed this pass. */
   indexRefreshFailed: string[]
 }
@@ -92,21 +123,22 @@ export async function runOutcome(): Promise<OutcomeRunResult> {
 
   // Indexes first — the benchmark half of the fill loop reads them straight
   // out of the cache and cannot fetch on its own.
-  const indexRefreshFailed = await refreshBenchmarkIndexes()
+  const fresh = new Map<string, OHLCV[]>()
+  const indexRefreshFailed = await refreshBenchmarkIndexes(fresh)
 
   const pending = await db.signalHistory.findMany({
     where: {
       signal: { in: ["golden_cross", "death_cross"] },
       signal_date: { lte: addDays(now, -ELIGIBLE_AGE_DAYS), gte: addDays(now, -STALE_AGE_DAYS) },
-      OR: [{ outcome_20d: null }, { benchmark_20d: null }],
     },
     orderBy: { signal_date: "asc" },
-    take: 100,
   })
+  const symbolFetchFailed = await fetchSymbols(pending.map(p => p.symbol), fresh)
 
   console.log(`Computing outcomes for ${pending.length} signal entries...`)
 
   let failed = 0
+  let corrected = 0
 
   // Process in parallel batches of 10 to avoid DB connection pool pressure
   const BATCH = 10
@@ -114,38 +146,53 @@ export async function runOutcome(): Promise<OutcomeRunResult> {
     await Promise.allSettled(pending.slice(i, i + BATCH).map(async entry => {
       try {
         const signalDate = new Date(entry.signal_date)
-        const windowEnd  = addDays(signalDate, WINDOW_END_CAL_DAYS)
         const idx        = marketIndexSymbol(getMarket(entry.asset_type, entry.symbol))
 
-        const barsInWindow = async (symbol: string) => dropClosedDays(symbol, await db.ohlcvCache.findMany({
-          where: { symbol, date: { gte: signalDate, lte: windowEnd } },
-          orderBy: { date: "asc" },
-          select: { date: true, open: true, high: true, low: true, close: true, volume: true },
-        }))
+        const barsSince = async (symbol: string) => {
+          const downloaded = fresh.get(symbol)?.map(b => ({ ...b, date: new Date(b.date) }))
+          const rows = downloaded?.filter(b => b.date >= signalDate) ?? await db.ohlcvCache.findMany({
+            where: { symbol, date: { gte: signalDate } },
+            orderBy: { date: "asc" },
+            select: { date: true, open: true, high: true, low: true, close: true, volume: true },
+          })
+          return dropClosedDays(symbol, rows)
+        }
         const [priceRows, idxRows] = await Promise.all([
-          barsInWindow(entry.symbol),
-          barsInWindow(idx.symbol),
+          barsSince(entry.symbol),
+          barsSince(idx.symbol),
         ])
 
-        const sym     = windowReturns(priceRows, entry.close_price, signalDate)
-        const idxBase = benchmarkBase(idxRows, signalDate)
-        const bench   = idxBase != null
+        // No bar for the signal's own day → only the price from the alert is left,
+        // which is good enough to fill a gap but not to overrule a stored value.
+        const dayClose = closeOnSignalDay(priceRows, signalDate)
+        const sym      = windowReturns(priceRows, dayClose ?? entry.close_price, signalDate)
+        const idxBase  = benchmarkBase(idxRows, signalDate)
+        const bench    = idxBase != null
           ? windowReturns(idxRows, idxBase, signalDate)
           : { d5: null, d10: null, d20: null }
 
-        // ?? keeps any previously stored value — passes only fill gaps
+        const symTrusted = fresh.has(entry.symbol) && dayClose !== null
+        const idxTrusted = fresh.has(idx.symbol)
         const merged = {
-          outcome_5d:    entry.outcome_5d    ?? sym.d5,
-          outcome_10d:   entry.outcome_10d   ?? sym.d10,
-          outcome_20d:   entry.outcome_20d   ?? sym.d20,
-          benchmark_5d:  entry.benchmark_5d  ?? bench.d5,
-          benchmark_10d: entry.benchmark_10d ?? bench.d10,
-          benchmark_20d: entry.benchmark_20d ?? bench.d20,
+          outcome_5d:    settleOutcome(entry.outcome_5d,    sym.d5,    symTrusted),
+          outcome_10d:   settleOutcome(entry.outcome_10d,   sym.d10,   symTrusted),
+          outcome_20d:   settleOutcome(entry.outcome_20d,   sym.d20,   symTrusted),
+          benchmark_5d:  settleOutcome(entry.benchmark_5d,  bench.d5,  idxTrusted),
+          benchmark_10d: settleOutcome(entry.benchmark_10d, bench.d10, idxTrusted),
+          benchmark_20d: settleOutcome(entry.benchmark_20d, bench.d20, idxTrusted),
         }
+        const changes = (Object.keys(merged) as (keyof typeof merged)[]).filter(k => merged[k] !== entry[k])
+        if (changes.length === 0 && entry.outcome_computed_at) return
+
         await db.signalHistory.update({
           where: { id: entry.id },
           data: { ...merged, outcome_computed_at: new Date() },
         })
+        for (const k of changes) {
+          if (entry[k] === null) continue
+          corrected++
+          console.log(`  ✎ ${entry.symbol} ${signalDate.toISOString().slice(0, 10)} ${k}: ${entry[k]!.toFixed(2)} → ${merged[k]!.toFixed(2)}`)
+        }
 
         const fmt = (v: number | null) => v != null ? `${v >= 0 ? "+" : ""}${v.toFixed(1)}%` : "N/A"
         console.log(`  ✓ ${entry.symbol} ${String(entry.signal_date).slice(0, 10)} ${entry.signal}: 5d=${fmt(merged.outcome_5d)} 10d=${fmt(merged.outcome_10d)} 20d=${fmt(merged.outcome_20d)} 大盤20d=${fmt(merged.benchmark_20d)}`)
@@ -156,7 +203,8 @@ export async function runOutcome(): Promise<OutcomeRunResult> {
     }))
   }
 
-  console.log(`Outcome computation complete. pending=${pending.length} failed=${failed}` +
+  console.log(`Outcome computation complete. pending=${pending.length} failed=${failed} corrected=${corrected}` +
+              (symbolFetchFailed.length ? ` symbolFetchFailed=${symbolFetchFailed.join(",")}` : "") +
               (indexRefreshFailed.length ? ` indexRefreshFailed=${indexRefreshFailed.join(",")}` : ""))
-  return { pending: pending.length, failed, indexRefreshFailed }
+  return { pending: pending.length, failed, corrected, symbolFetchFailed, indexRefreshFailed }
 }

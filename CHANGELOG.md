@@ -1,5 +1,26 @@
 # Changelog
 
+## [Unreleased] — 5/10/20-day results are corrected, not frozen
+
+### Fixed
+
+- **A wrong 5/10/20-day result no longer stays wrong.** Values were never touched once stored. On
+  2026-12-31, 7 of 118 rested on a mid-session price: all three results of HOOD 04-30 and LEU 05-07,
+  and PYPL 11-04 at 20 days (stored -0.02%, really -2.01%). The daily job now downloads each symbol
+  and recomputes every cross 10 to 120 days old, replacing what disagrees and logging it with ✎.
+- **A stock split after a signal no longer shows as a crash.** Both ends of the calculation come from
+  the same download instead of dividing a restated price by the one in the alert.
+- **A hole in the data is left empty** instead of being priced from a bar weeks later.
+
+If a symbol cannot be downloaded, the cache fills empty fields only.
+
+### Notes
+
+- The first run after deploying corrects PYPL 11-04. HOOD 04-30 and LEU 05-07 are past 120 days and
+  are not reached.
+- The manual and help page now say how the days are counted: the close 7, 14 or 28 calendar days
+  later. The calculation itself has always worked this way.
+
 ## [Unreleased] — a running session's price is not a close
 
 ### Fixed

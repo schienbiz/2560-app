@@ -36,7 +36,8 @@ vi.mock("../src/cache.js", () => ({
 }))
 
 import {
-  addDays, firstCloseOnOrAfter, windowReturns, benchmarkBase,
+  addDays, firstCloseOnOrAfter, windowReturns, benchmarkBase, settleOutcome,
+  MAX_TARGET_LAG_DAYS,
   WINDOW_CAL_DAYS, BENCHMARK_BASE_MAX_LAG_DAYS,
 } from "../src/utils/outcome-math.js"
 import type { PriceBar } from "../src/utils/outcome-math.js"
@@ -102,9 +103,23 @@ describe("runOutcome", () => {
     indexFetch.mockReset()
     bulkInsert.mockReset()
     updateSignal.mockResolvedValue(undefined)
-    indexFetch.mockResolvedValue([{ date: "2026-09-07", open: 1, high: 1, low: 1, close: 1, volume: 1 }])
+    // Everything comes from the cache unless a test says otherwise.
+    indexFetch.mockImplementation(async () => { throw new Error("download unavailable") })
     bulkInsert.mockResolvedValue(undefined)
   })
+
+  /**
+   * Prices the download returns. Until a test calls this, every per-symbol
+   * download fails and the run works from the cache (findManyOhlcv).
+   */
+  const INDEXES = ["SPY", "0050.TW", "BTCUSDT"]
+  const asBars = (rows: PriceBar[]) => rows.map(r => ({
+    date: r.date.toISOString().slice(0, 10), open: r.close, high: r.close, low: r.close, close: r.close, volume: 1 }))
+  const download = (bySymbol: Record<string, PriceBar[]>) =>
+    indexFetch.mockImplementation(async (symbol: string) => {
+      if (!bySymbol[symbol]) throw new Error(`no download for ${symbol}`)
+      return asBars(bySymbol[symbol])
+    })
 
   const entry = {
     id: "sig1",
@@ -117,11 +132,12 @@ describe("runOutcome", () => {
     benchmark_5d: null, benchmark_10d: null, benchmark_20d: null,
   }
 
-  it("selects rows whose 20d outcome OR benchmark is still missing, inside the age window", async () => {
+  it("selects every cross inside the age window, finished or not, with no row limit", async () => {
     findManySignals.mockResolvedValue([])
     await runOutcome()
     const where = findManySignals.mock.calls[0][0].where
-    expect(where.OR).toEqual([{ outcome_20d: null }, { benchmark_20d: null }])
+    expect(where.OR).toBeUndefined()
+    expect(findManySignals.mock.calls[0][0].take).toBeUndefined()   // oldest-first + a cap would starve new rows
     expect(where.signal_date.lte).toBeInstanceOf(Date)
     expect(where.signal_date.gte).toBeInstanceOf(Date)
     // eligibility ordering: stale cutoff (gte) is older than maturity cutoff (lte)
@@ -146,7 +162,7 @@ describe("runOutcome", () => {
     expect(data.outcome_computed_at).toBeInstanceOf(Date)
   })
 
-  it("never overwrites previously stored values (second pass fills only the gaps)", async () => {
+  it("from the cache alone it fills gaps but never overwrites", async () => {
     // first pass stored outcome_5d = -7.73; later bars now allow 10d/20d
     findManySignals.mockResolvedValue([{ ...entry, outcome_5d: -7.73 }])
     findManyOhlcv.mockImplementation(({ where }: { where: { symbol: string } }) =>
@@ -207,6 +223,7 @@ describe("runOutcome", () => {
 
   it("refreshes all three benchmark indexes before filling, and writes them to the cache", async () => {
     findManySignals.mockResolvedValue([])
+    download(Object.fromEntries(INDEXES.map(s => [s, dailyBars(34)])))
     await runOutcome()
 
     const fetched = indexFetch.mock.calls.map(c => c[0]).sort()
@@ -247,10 +264,112 @@ describe("runOutcome", () => {
     findManyOhlcv.mockImplementation(({ where }: { where: { symbol: string } }) =>
       where.symbol === "PYPL" ? Promise.reject(new Error("boom")) : Promise.resolve(dailyBars(34)))
 
+    download(Object.fromEntries(INDEXES.map(s => [s, dailyBars(34)])))
     const result = await runOutcome()
     expect(result.pending).toBe(2)
+    expect(result.symbolFetchFailed.sort()).toEqual(["HOOD", "PYPL"])
     expect(result.failed).toBe(1)
     expect(result.indexRefreshFailed).toEqual([])
+  })
+})
+
+// ─── corrections ─────────────────────────────────────────────────────────────
+
+describe("runOutcome — stored results are corrected from fresh prices", () => {
+  const D = (s: string) => new Date(`${s}T00:00:00.000Z`)
+  const bars = (rows: [string, number][]) => rows.map(([d, c]) =>
+    ({ date: d, open: c, high: c, low: c, close: c, volume: 1 }))
+  const done = { benchmark_5d: 0, benchmark_10d: 0, benchmark_20d: 0, outcome_computed_at: D("2026-12-03") }
+  const flat = bars([["2026-11-04", 700], ["2026-11-11", 700], ["2026-11-18", 700], ["2026-12-02", 700]])
+  /** The production row: close 60.20, results stored through 12-02 from a mid-session 60.19. */
+  const pypl = {
+    id: "p", symbol: "PYPL", asset_type: "stock", signal: "golden_cross",
+    signal_date: D("2026-11-04"), close_price: 60.2,
+    outcome_5d: 1, outcome_10d: 2, outcome_20d: -0.02, ...done,
+  }
+  const pyplBars = bars([["2026-11-04", 60.2], ["2026-11-11", 60.802], ["2026-11-18", 61.404], ["2026-12-02", 58.99]])
+  const run = async (row: object, prices: Record<string, unknown[]>, cache: unknown[] = []) => {
+    findManySignals.mockResolvedValue([row])
+    findManyOhlcv.mockResolvedValue(cache)
+    updateSignal.mockReset(); updateSignal.mockResolvedValue(undefined)
+    indexFetch.mockImplementation(async (s: string) => { if (!prices[s]) throw new Error("down"); return prices[s] })
+    const result = await runOutcome()
+    return { result, data: updateSignal.mock.calls[0]?.[0].data }
+  }
+
+  it("PYPL 11-04: the 20-day result becomes -2.01%, the correct ones stay as they are", async () => {
+    const { result, data } = await run(pypl, { PYPL: pyplBars, SPY: flat })
+    expect(data.outcome_20d).toBeCloseTo(-2.01, 2)
+    expect(data).toMatchObject({ outcome_5d: 1, outcome_10d: 2 })
+    expect(result.corrected).toBe(1)
+  })
+
+  it("nothing to change → the row is not written", async () => {
+    const { result } = await run({ ...pypl, outcome_20d: (58.99 / 60.2 - 1) * 100 }, { PYPL: pyplBars, SPY: flat })
+    expect(updateSignal).not.toHaveBeenCalled()
+    expect(result.corrected).toBe(0)
+  })
+
+  it("the starting price is that day's close, not the mid-session price in the alert (HOOD 04-30)", async () => {
+    const { data } = await run({ ...pypl, close_price: 73.628, outcome_20d: null },
+      { PYPL: bars([["2026-11-04", 72.89], ["2026-12-02", 84.84]]), SPY: flat })
+    expect(data.outcome_20d).toBeCloseTo(16.39, 2)
+    expect(data).not.toHaveProperty("close_price")
+  })
+
+  it("a 4-for-1 split after the signal is not a 75% crash", async () => {
+    const { data } = await run({ ...pypl, close_price: 400, outcome_20d: null },
+      { PYPL: bars([["2026-11-04", 100], ["2026-12-02", 103]]), SPY: flat })
+    expect(data.outcome_20d).toBeCloseTo(3)
+  })
+
+  it("download failed → a different price in the cache does not overrule the stored result", async () => {
+    const cache = pyplBars.map(b => ({ ...b, date: D(b.date) }))
+    const { result } = await run(pypl, { SPY: flat }, cache)
+    expect(updateSignal).not.toHaveBeenCalled()
+    expect(result).toMatchObject({ corrected: 0, failed: 0, symbolFetchFailed: ["PYPL"] })
+  })
+
+  it("the signal day itself is missing from the download → nothing stored is overruled", async () => {
+    await run(pypl, { PYPL: pyplBars.slice(1), SPY: flat })
+    expect(updateSignal).not.toHaveBeenCalled()
+  })
+
+  it("a shorter download never erases a stored result", async () => {
+    await run(pypl, { PYPL: pyplBars.slice(0, 3), SPY: flat })
+    expect(updateSignal).not.toHaveBeenCalled()
+  })
+
+  it("benchmarks are corrected the same way", async () => {
+    const spy = bars([["2026-11-04", 700], ["2026-11-11", 700], ["2026-11-18", 700], ["2026-12-02", 714]])
+    const { data } = await run({ ...pypl, outcome_20d: (58.99 / 60.2 - 1) * 100 }, { PYPL: pyplBars, SPY: spy })
+    expect(data.benchmark_20d).toBeCloseTo(2)
+  })
+
+  it("downloads each symbol once, however many signals it has", async () => {
+    findManySignals.mockResolvedValue([pypl, { ...pypl, id: "p2" }, { ...pypl, id: "s", symbol: "SPY" }])
+    findManyOhlcv.mockResolvedValue([])
+    indexFetch.mockReset(); indexFetch.mockResolvedValue(pyplBars)
+    await runOutcome()
+    const asked = indexFetch.mock.calls.map(c => c[0]).sort()
+    expect(asked).toEqual(["0050.TW", "BTCUSDT", "PYPL", "SPY"])
+  })
+})
+
+describe("settleOutcome", () => {
+  it("ignores rounding noise", () => {
+    expect(settleOutcome(5, 5.009, true)).toBe(5)
+    expect(settleOutcome(5, 5.02, true)).toBe(5.02)
+  })
+})
+
+describe("a target day without a price", () => {
+  const at = (lag: number) => [{ date: addDays(SIGNAL, 7 + lag), close: 107 }]
+  it("waits out the longest real closure, Lunar New Year", () => {
+    expect(windowReturns(at(MAX_TARGET_LAG_DAYS), 100, SIGNAL).d5).toBeCloseTo(7)
+  })
+  it("beyond that the data is missing, so the result stays empty", () => {
+    expect(windowReturns(at(MAX_TARGET_LAG_DAYS + 1), 100, SIGNAL).d5).toBeNull()
   })
 })
 
