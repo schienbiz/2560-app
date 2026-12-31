@@ -50,12 +50,40 @@ export function coverageMatureDays(horizon: keyof typeof WINDOW_CAL_DAYS): numbe
   return Math.max(WINDOW_CAL_DAYS[horizon] + FILL_SLACK_CAL_DAYS, ELIGIBLE_AGE_DAYS + 1)
 }
 
+/**
+ * How far past its target a horizon's bar may be. Taiwan's Lunar New Year closure
+ * is the longest gap a real calendar produces (2026: 02-12 to 02-22, 11 days).
+ * Anything longer is missing data, and pricing "5 days later" from a bar weeks
+ * away would be wrong without looking wrong.
+ */
+export const MAX_TARGET_LAG_DAYS = 12
+
 export function addDays(d: Date, days: number): Date {
   return new Date(d.getTime() + days * 86_400_000)
 }
 
 export function firstCloseOnOrAfter(rows: PriceBar[], target: Date): number | null {
-  return rows.find(r => r.date >= target)?.close ?? null
+  const bar = rows.find(r => r.date >= target)
+  return bar && bar.date <= addDays(target, MAX_TARGET_LAG_DAYS) ? bar.close : null
+}
+
+/** Close on the signal's own day, or null when the series has no such bar. */
+export function closeOnSignalDay(rows: PriceBar[], signalDate: Date): number | null {
+  return rows.find(r => r.date.getTime() === signalDate.getTime())?.close ?? null
+}
+
+/** Percentage points. Smaller differences are rounding in the source, not a correction. */
+export const CORRECTION_MIN_DIFF = 0.01
+
+/**
+ * What to store for one horizon. A gap is filled from whatever is available; a
+ * value already stored is replaced only when `trusted` data disagrees with it, and
+ * never by null.
+ */
+export function settleOutcome(stored: number | null, computed: number | null, trusted: boolean): number | null {
+  if (stored === null) return computed
+  if (computed === null || !trusted) return stored
+  return Math.abs(computed - stored) >= CORRECTION_MIN_DIFF ? computed : stored
 }
 
 /** % change from `base` to the first close on/after each horizon target. */
