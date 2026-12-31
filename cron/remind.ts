@@ -9,6 +9,7 @@
 
 import { db } from "../src/db.js"
 import { deliver, maskRecipient } from "./notify.js"
+import { retryKeyFor } from "./send-once.js"
 
 type Market = "tw" | "us" | "crypto"
 
@@ -117,7 +118,7 @@ export async function runRemind(markets?: Market[]): Promise<RemindRunResult> {
       const dueStr = r.remind_date.toISOString().slice(0, 10)
       const late   = r.remind_date < today ? `（原訂 ${dueStr}，補送）` : ""
       const msg = `🔔 提醒：${r.symbol}${late}${r.note ? `\n${r.note}` : ""}`
-      const outcome = await deliver(r.platform, r.user_id, msg)
+      const outcome = await deliver(r.platform, r.user_id, msg, retryKeyFor("remind", r.id))
       if (outcome === "deactivated") {
         // Unreachable for good — expired, NOT marked sent. It was never
         // delivered and the record has to keep saying so.

@@ -139,7 +139,10 @@ model SignalNotification {
   symbol      String
   signal      SignalType
   signal_date DateTime
+  /// First attempt. Not proof of delivery: see pending_since.
   sent_at     DateTime   @default(now())
+  /// Set while a send is in flight or its result is unknown; NULL = settled.
+  pending_since DateTime?
 
   @@unique([user_id, platform, symbol, signal_date, signal])
   @@index([symbol, signal_date])

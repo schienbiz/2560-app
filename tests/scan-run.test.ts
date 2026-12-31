@@ -36,6 +36,7 @@ const pushTelegram  = vi.fn()
 const adapterFetch  = vi.fn()
 const claim         = vi.fn()
 const release       = vi.fn()
+const confirm       = vi.fn()
 /** Recipients the mocked deliver() should report as permanently unreachable. */
 const deactivateFor = new Set<string>()
 
@@ -79,7 +80,11 @@ vi.mock("../src/utils/ohlcv.js", async importOriginal => {
 const closedDayCheck = vi.fn()
 vi.mock("../src/utils/closed-days.js", () => ({ dropClosedDays: (...a: unknown[]) => closedDayCheck(...a) }))
 vi.mock("../src/utils/notify-dedup.js", () => ({
-  claimNotification:   (...a: unknown[]) => claim(...a),
+  // send-once.test.ts covers the shortcut and the unknown-result path for real.
+  notificationState:   async () => "open",
+  claimNotification:   async (...a: unknown[]) => (await claim(...a)) ? { kind: "new" } : null,
+  confirmNotification: (...a: unknown[]) => confirm(...a),
+  markUnconfirmed:     async () => undefined,
   releaseNotification: (...a: unknown[]) => release(...a),
 }))
 // Mirrors the real cron/notify.ts::deliver — it dispatches by platform and
@@ -265,6 +270,7 @@ describe("runScan", () => {
     const r = await runScan()
     expect(r.notified).toBe(1)
     expect(historyRows.size).toBe(1)
+    expect(confirm).toHaveBeenCalledTimes(1)
   })
 
   it("a cross the previous run missed goes out on the next one — late, labelled, keyed on the cross bar", async () => {
@@ -369,6 +375,8 @@ describe("runScan", () => {
     const r = await runScan()
     expect(r.notified).toBe(0)
     expect(pushTelegram).not.toHaveBeenCalled()
+    expect(r.deactivated).toEqual([])      // skipped is not the same as unreachable
+    expect(historyRows.size).toBe(0)
   })
 
   it("releases the claim when the push fails, so a re-run can retry", async () => {
