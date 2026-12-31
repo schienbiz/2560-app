@@ -4,7 +4,7 @@ import type { MarketAdapter } from "../adapters/interface.js"
  * Never-throwing live quote — the display-layer price source.
  *
  * The OHLCV cache is tuned for the signal layer: settled TW bars stay "fresh"
- * until the next 05:30 UTC so scan-tw always scores that day's close — which
+ * until the next market close so scan-tw always scores that day's close — which
  * means during the entire next TW session (01:00–05:30 UTC) every cached read
  * still ends at YESTERDAY's bar. Signals should see settled closes; a price
  * shown to the user as 現價 should not. Any route that displays a current

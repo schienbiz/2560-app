@@ -56,6 +56,41 @@ export function parseV8MetaPrice(json: YahooResponse): number | null {
   return typeof price === "number" && price > 0 ? price : null
 }
 
+/**
+ * How long after the bell a bar is accepted without a trade stamped at the bell.
+ * A thinly traded stock's last trade can come well before the close, so its
+ * `regularMarketTime` never reaches the end of the session. Yahoo's Taiwan feed
+ * also runs late, so the bell alone does not prove the price is final.
+ * Must stay under the 37 minutes between the TWSE close and scan-tw (06:07 UTC).
+ */
+const CLOSE_GRACE_S = 30 * 60
+
+/**
+ * Is this bar's session still going on (or its closing price not in yet)?
+ *
+ * Yahoo hands out today's candle from the opening bell, with the latest trade as
+ * its "close". A strategy on daily closes must not read it: until 2026-12-31 a
+ * chart opened mid-session stored that price and scored crosses on it (five such
+ * closes were still in the cache, up to 2.9% off). Kraken's unfinished candle is
+ * dropped the same way in normalizeKrakenBars.
+ *
+ * Without session times in `meta` there is nothing to judge by, so the bar stays.
+ */
+export function isUnfinishedBar(barTs: number, meta: YahooChartMeta | undefined, now: number = Date.now()): boolean {
+  const { start, end } = meta?.currentTradingPeriod?.regular ?? {}
+  const off = meta?.gmtoffset
+  if (typeof start !== "number" || typeof end !== "number" || typeof off !== "number") return false
+
+  // Compared by exchange-local day: mid-session the last bar can carry the time
+  // of the latest trade instead of the opening bell.
+  const day = (t: number) => Math.floor((t + off) / 86_400)
+  if (day(barTs) !== day(start)) return false                   // an earlier session
+
+  const nowS = now / 1000
+  const lastTrade = meta?.regularMarketTime
+  return nowS < end + CLOSE_GRACE_S && !(typeof lastTrade === "number" && lastTrade >= end)
+}
+
 interface YahooQuoteArrays {
   open:   (number | null)[]
   high:   (number | null)[]
@@ -81,6 +116,7 @@ export function normalizeYahooBars(
   quote: YahooQuoteArrays,
   days: number,
   meta?: YahooChartMeta,
+  now: number = Date.now(),
 ): OHLCV[] {
   const bars: OHLCV[] = []
   for (let i = 0; i < timestamp.length; i++) {
@@ -94,6 +130,7 @@ export function normalizeYahooBars(
       }
       continue   // no usable close → unusable bar
     }
+    if (i === timestamp.length - 1 && isUnfinishedBar(timestamp[i], meta, now)) continue
     const pos = (v: number | null | undefined) => (v != null && v > 0 ? v : close)
     bars.push({
       date:   new Date(timestamp[i] * 1000).toISOString().slice(0, 10),
@@ -331,7 +368,10 @@ export class YahooFinanceAdapter implements MarketAdapter {
         bars[bars.length - 1].date === new Date(timestamp[lastIdx] * 1000).toISOString().slice(0, 10)) {
       console.log(`[yahoo] ${symbol} ${bars[bars.length - 1].date} close was null — filled ${bars[bars.length - 1].close} from meta`)
     }
-    return bars.length > 0 ? bars : null
+    if (bars.length > 0) return bars
+    // First day of trading, bell not rung yet: listed here, just no close so far.
+    // null would send the caller looking on the other exchange.
+    return lastIdx >= 0 && isUnfinishedBar(timestamp[lastIdx], result.meta) ? [] : null
   }
 }
 

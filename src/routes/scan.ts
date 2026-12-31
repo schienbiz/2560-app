@@ -55,8 +55,8 @@ scanRouter.get("/", async c => {
         symbol:      item.symbol,
         asset_type:  assetType,
         // Live quote, not the cached bar close: during TW market hours the
-        // settled-day cache still ends at yesterday's bar (kept fresh until
-        // 05:30 UTC for scan-tw), so the bar close is the PREVIOUS session's
+        // settled-day cache still ends at yesterday's bar (an unfinished
+        // session is never cached), so the bar close is the PREVIOUS session's
         // close — visibly wrong next to a brokerage app's real-time price.
         close:       quote ?? latest?.close ?? null,
         signal:      enough ? result.signal : "none",

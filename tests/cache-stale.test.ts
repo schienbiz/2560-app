@@ -15,7 +15,7 @@ describe("isCacheStale", () => {
     })
   })
 
-  describe("stock — today's forming bar gets a 30-minute TTL", () => {
+  describe("stock — today's bar gets a 30-minute TTL", () => {
     it("today's bar fetched 20 min ago is fresh", () => {
       expect(isCacheStale(d("2026-07-05"), minsAgo(20), "stock", NOW)).toBe(false)
     })
@@ -24,13 +24,11 @@ describe("isCacheStale", () => {
     })
   })
 
-  describe("stock — settled past day keeps the overnight buffer", () => {
-    it("fetched this morning is still fresh (next 05:30 UTC not reached)", () => {
-      // fetchedAt 2026-07-05 06:00Z → fresh until 2026-07-06 05:30Z; NOW is 07-05 12:00Z
-      expect(isCacheStale(d("2026-07-03"), new Date("2026-07-05T06:00:00Z"), "stock", NOW)).toBe(false)
+  describe("stock — a past-day series lasts until the next market close", () => {
+    it("fetched after Hong Kong's close is still fresh before the US one", () => {
+      expect(isCacheStale(d("2026-07-03"), new Date("2026-07-05T08:35:00Z"), "stock", NOW)).toBe(false)
     })
-    it("fetched yesterday is stale (past next 05:30 UTC)", () => {
-      // fetchedAt 2026-07-04 06:00Z → stale after 2026-07-05 05:30Z; NOW is 07-05 12:00Z
+    it("fetched yesterday is stale", () => {
       expect(isCacheStale(d("2026-07-03"), new Date("2026-07-04T06:00:00Z"), "stock", NOW)).toBe(true)
     })
   })
@@ -46,14 +44,14 @@ describe("isCacheStale", () => {
       expect(isCacheStale(d("2026-07-05"), new Date("2026-07-05T06:05:00Z"), "stock", scanTime)).toBe(true)
     })
     it("fetched during the overnight window (00:30) → stale at the SAME day's 06:00 scan", () => {
-      // "Next 05:30", not "next day 05:30": a cold-start fetch at 00:30 holds
+      // "Next close", not "next day's": a cold-start fetch at 00:30 holds
       // yesterday's closes and must expire before the same morning's scan.
       const scanTime = Date.parse("2026-07-06T06:00:00Z")
       expect(isCacheStale(d("2026-07-05"), new Date("2026-07-06T00:30:00Z"), "stock", scanTime)).toBe(true)
     })
-    it("overnight consumers (00:00–05:30) still ride the buffer", () => {
+    it("fetched by last night's US scan → no refetch overnight", () => {
       const remindTime = Date.parse("2026-07-06T00:30:00Z")
-      expect(isCacheStale(d("2026-07-05"), new Date("2026-07-05T06:05:00Z"), "stock", remindTime)).toBe(false)
+      expect(isCacheStale(d("2026-07-05"), new Date("2026-07-05T22:07:00Z"), "stock", remindTime)).toBe(false)
     })
   })
 })

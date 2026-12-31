@@ -2,8 +2,8 @@
  * OHLCV cache layer.
  *
  * Freshness (see isCacheStale for the reasoning behind each number):
- *   Stock, bar dated today (still forming): 30 minutes
- *   Stock, settled past day:                until the next 05:30 UTC
+ *   Stock, bar dated today:                 30 minutes
+ *   Stock, newest bar from a past day:      until the next SETTLE_TIMES_UTC
  *   Crypto:                                 15 minutes
  *
  * Those answer "must I refetch before trusting this for a SIGNAL?". Reporting
@@ -16,26 +16,29 @@ import { dropClosedDays } from "./utils/closed-days.js"
 import type { OHLCV, AssetType } from "./engine/types.js"
 
 /**
+ * When each market's close is certain to be available: the bell plus the 30
+ * minutes yahoo.ts allows. In UTC, before the scan that needs it:
+ *   06:00  Taiwan (13:30 local)              scan-tw 06:07
+ *   20:30  US, summer time                   scan-us 22:07
+ *   21:30  US, winter time                   scan-us 22:07
+ *   08:30  Hong Kong (no scan; charts only)
+ */
+export const SETTLE_TIMES_UTC: ReadonlyArray<readonly [number, number]> = [[6, 0], [8, 30], [20, 30], [21, 30]]
+
+/**
  * Is the cached series stale?
  *
  * `latestBarDate` is the date of the newest cached bar; `fetchedAt` is when it
  * was written. Pure (inject `now` for tests).
  *
- * Stock nuance: a bar dated *today* is still forming during market hours. The
- * old rule ("fresh until 08:00 UTC next day") froze an intraday snapshot for up
- * to ~14 hours, so an on-demand chart opened mid-session kept a mid-day price as
- * the last MA point through the real close. Today-dated stock bars now get a
- * 30-minute TTL so interactive reads refresh; settled past days keep the long
- * overnight buffer.
+ * Stocks: the adapter only returns finished sessions (see isUnfinishedBar), so a
+ * series whose newest bar is from a past day is complete until some market's next
+ * close is in. That moment has to end its life: a chart opened mid-session caches
+ * yesterday's series, and the scan after the bell must not be served it, or it
+ * would miss the day it is there to look at.
  *
- * The settled-day horizon must expire BEFORE the earliest daily scan (scan-tw
- * at 06:00 UTC, minutes after the 05:30 UTC TWSE close). With the previous
- * 08:00 UTC horizon, a series fetched by yesterday's 06:00 scan was still
- * "fresh" at today's 06:00 scan — the scan scored yesterday's bars, and since
- * detectCross only fires on the last bar transition, a cross landing on
- * today's bar was never detected once tomorrow's refetch moved past it.
- * 05:30 UTC keeps every overnight consumer (morning summary 00:00, remind
- * 00:30) on the buffer while guaranteeing each scan sees that day's close.
+ * A today-dated bar is already a close; 30 minutes lets a late correction from
+ * Yahoo through.
  */
 export function isCacheStale(
   latestBarDate: Date,
@@ -48,17 +51,14 @@ export function isCacheStale(
   }
   const todayUTC = new Date(now).toISOString().slice(0, 10)
   if (latestBarDate.toISOString().slice(0, 10) === todayUTC) {
-    return now - fetchedAt.getTime() > 30 * 60 * 1000    // forming bar → short TTL
+    return now - fetchedAt.getTime() > 30 * 60 * 1000
   }
-  // Settled past day: fresh until the NEXT 05:30 UTC after the fetch — just
-  // before scan-tw (06:00 UTC), the earliest daily scan. "Next" (not "the day
-  // after"): a fetch landing between 00:00 and 05:30 (morning summary/remind
-  // cold start) must expire at the SAME day's 05:30, or the 06:00 scan would
-  // be served yesterday's series and the day's cross silently dropped.
-  const cutoff = new Date(fetchedAt)
-  cutoff.setUTCHours(5, 30, 0, 0)
-  if (cutoff.getTime() <= fetchedAt.getTime()) cutoff.setUTCDate(cutoff.getUTCDate() + 1)
-  return now > cutoff.getTime()
+  return SETTLE_TIMES_UTC.some(([h, m]) => {
+    const next = new Date(fetchedAt)
+    next.setUTCHours(h, m, 0, 0)
+    if (next.getTime() <= fetchedAt.getTime()) next.setUTCDate(next.getUTCDate() + 1)
+    return now >= next.getTime()
+  })
 }
 
 interface CachedRow {
