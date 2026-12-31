@@ -1,5 +1,33 @@
 # Changelog
 
+## [Unreleased] — signal alerts: not lost when cut off, not doubled when the answer is lost
+
+Adds one nullable column, `SignalNotification.pending_since`, applied by the Render build.
+Existing rows need no change and are never sent again.
+
+### Fixed
+
+- **An alert cut off mid-send is no longer lost.** The row that means "sent" was written before
+  sending, so a restart in between silenced that alert for good. The message is now composed first,
+  and the row stays pending until the platform accepts it. A claim left pending for 60 seconds is
+  taken over by the next run that still sees the signal: crosses are looked for on the last two
+  bars, 接近/離開進場區 only on the latest one.
+- **A lost answer no longer sends a LINE message twice.** Signal alerts and reminders carry LINE's
+  retry key, so LINE delivers one message per key for 24 hours. An unanswered push is repeated once
+  in the same run.
+- **Telegram has no such key.** When its answer is lost, the next run sends the alert again with
+  「🔁 上次送出後沒收到平台回應，補送一次（可能重複）」. Previously it was sent again without a word.
+
+### Changed
+
+- The late-cross line now ends in 「（補送）」. It used to blame missing data, which is no longer the
+  only reason.
+
+### Known gap
+
+- Telegram reminders and the morning summary do not use the pending state. A Telegram reminder whose
+  answer is lost can still be repeated without the 🔁 line.
+
 ## [Unreleased] — Taiwan closed days, and no hit rate on 強確認死叉
 
 ### Fixed

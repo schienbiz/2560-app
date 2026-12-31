@@ -13,9 +13,15 @@
  *
  * Claim-then-send, not check-then-send. `claimNotification` INSERTs the
  * idempotency key and lets the unique constraint arbitrate, so two concurrent
- * senders cannot both win. If the send then fails the claim is released, so a
- * re-run of the same scan can retry it rather than the alert being lost to a
- * transient push error.
+ * senders cannot both win.
+ *
+ * A claim is PENDING until the platform has answered. The row alone used to mean
+ * "sent", so a process killed between the insert and the push silenced that
+ * alert for good. Now:
+ *   pending_since NULL        settled: delivered, never send again
+ *   pending_since recent      someone is sending it right now
+ *   pending_since older than  that sender died, or never heard back. The next
+ *     CLAIM_LEASE_MS          run takes the claim over and tries again
  */
 
 import { db } from "../db.js"
@@ -35,39 +41,82 @@ function isUniqueViolation(err: unknown): boolean {
 }
 
 /**
- * Reserve the right to send this notification.
- * Returns false when someone (or an earlier run) already holds it.
+ * How long a sender may hold a claim before it is presumed dead. Must exceed the
+ * longest push in cron/notify.ts (LINE: two 10s attempts and a 1s pause). Short
+ * enough that a same-day re-run can usually pick the alert up.
  */
-export async function claimNotification(key: NotificationKey): Promise<boolean> {
-  try {
-    await db.signalNotification.create({
-      data: {
-        user_id:     key.userId,
-        platform:    key.platform,
-        symbol:      key.symbol,
-        signal:      key.signal,
-        signal_date: key.signalDate,
-      },
-    })
-    return true
-  } catch (err) {
-    if (isUniqueViolation(err)) return false
-    throw err
-  }
+export const CLAIM_LEASE_MS = 60_000
+
+export type Claim =
+  | { kind: "new" }
+  /** An earlier attempt began at `firstTriedAt` and nobody knows how it ended. */
+  | { kind: "retry"; firstTriedAt: Date }
+
+const uniqueKey = (key: NotificationKey) => ({
+  user_id:     key.userId,
+  platform:    key.platform,
+  symbol:      key.symbol,
+  signal:      key.signal,
+  signal_date: key.signalDate,
+})
+
+/**
+ * Is there nothing left to do for this notification? Lets a run skip composing
+ * (an AI call) for alerts already sent. Only a shortcut: the claim decides.
+ */
+export async function isHandled(key: NotificationKey): Promise<boolean> {
+  const row = await db.signalNotification.findFirst({ where: uniqueKey(key), select: { pending_since: true } })
+  return row !== null &&
+    (row.pending_since === null || row.pending_since.getTime() > Date.now() - CLAIM_LEASE_MS)
 }
 
 /**
- * Give the claim back after a failed send, so the next run may retry.
- * Never throws: losing the release is far less bad than losing the scan.
+ * Reserve the right to send. Null when it is settled or another sender has it.
+ * The takeover is one conditional UPDATE, so two runs cannot both win it.
+ */
+export async function claimNotification(key: NotificationKey): Promise<Claim | null> {
+  try {
+    await db.signalNotification.create({ data: { ...uniqueKey(key), pending_since: new Date() } })
+    return { kind: "new" }
+  } catch (err) {
+    if (!isUniqueViolation(err)) throw err
+  }
+  const taken = await db.signalNotification.updateMany({
+    where: { ...uniqueKey(key), pending_since: { lte: new Date(Date.now() - CLAIM_LEASE_MS) } },
+    data:  { pending_since: new Date() },
+  })
+  if (taken.count === 0) return null
+  const row = await db.signalNotification.findFirst({ where: uniqueKey(key), select: { sent_at: true } })
+  return { kind: "retry", firstTriedAt: row?.sent_at ?? new Date(0) }
+}
+
+/**
+ * The platform accepted it. Tried three times: if this write is lost the alert
+ * goes out again. Never throws, because the user already has the message.
+ */
+export async function confirmNotification(key: NotificationKey): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await db.signalNotification.updateMany({ where: uniqueKey(key), data: { pending_since: null } })
+      return
+    } catch (err) {
+      if (attempt === 3) { console.error("  ⚠ sent, but could not record it; it may go out again:", err); return }
+      await new Promise(r => setTimeout(r, 500 * attempt))
+    }
+  }
+}
+
+/** No answer from the platform: open the claim to the very next run. Never throws. */
+export async function markUnconfirmed(key: NotificationKey): Promise<void> {
+  await db.signalNotification.updateMany({ where: uniqueKey(key), data: { pending_since: new Date(0) } })
+    .catch(err => console.error("  ⚠ could not mark a send as unconfirmed; its claim will expire instead:", err))
+}
+
+/**
+ * Give the claim back after a send that certainly did not happen.
+ * Never throws: if this fails the claim simply expires, and the next run retries.
  */
 export async function releaseNotification(key: NotificationKey): Promise<void> {
-  await db.signalNotification.deleteMany({
-    where: {
-      user_id:     key.userId,
-      platform:    key.platform,
-      symbol:      key.symbol,
-      signal:      key.signal,
-      signal_date: key.signalDate,
-    },
-  }).catch(err => console.error("  ⚠ could not release notification claim:", err))
+  await db.signalNotification.deleteMany({ where: uniqueKey(key) })
+    .catch(err => console.error("  ⚠ could not release notification claim:", err))
 }

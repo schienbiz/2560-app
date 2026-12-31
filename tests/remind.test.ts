@@ -61,6 +61,17 @@ describe("runRemind", () => {
     expect(update.mock.calls[0][0].data).toEqual({ sent: true })
   })
 
+  it("a repeat of the same reminder carries the same LINE retry key, another one does not", async () => {
+    findMany.mockResolvedValue([reminder()])
+    await runRemind(); await runRemind()
+    findMany.mockResolvedValue([reminder({ id: "r2" })])
+    await runRemind()
+    const keys = deliverMock.mock.calls.map(c => c[3])
+    expect(keys[0]).toMatch(/^[0-9a-f]{8}-/)
+    expect(keys[1]).toBe(keys[0])
+    expect(keys[2]).not.toBe(keys[0])
+  })
+
   it("still delivers one missed by a day or two — late beats never", async () => {
     findMany.mockResolvedValue([reminder({ remind_date: d("2026-09-07") })])
     const r = await runRemind()

@@ -16,17 +16,17 @@ import { getAdapter } from "../src/adapters/index.js"
 import { computeMA, scoreSignal, hasSufficientBars, formatStrongDeathLine, FACTOR_COUNT } from "../src/engine/index.js"
 import { getOrFetchOHLCV, fetchDaysFor } from "../src/utils/ohlcv.js"
 import { dropClosedDays } from "../src/utils/closed-days.js"
-import { claimNotification, releaseNotification } from "../src/utils/notify-dedup.js"
+import { sendOnce } from "./send-once.js"
 import { evaluateStrongDeath, getMarket } from "../src/utils/strong-death.js"
 import type { MarketBucket } from "../src/utils/strong-death.js"
 import { notifyInsight } from "../src/services/ai.js"
 import { fetchFearGreed, scoreFearGreed } from "../src/services/news.js"
 import { fetchNextEarnings, earningsLine, usEasternDate } from "../src/services/earnings.js"
 import type { SentimentResult } from "../src/services/news.js"
-import { deliver, maskRecipient } from "./notify.js"
+import { maskRecipient } from "./notify.js"
 import type { ChartData } from "../src/engine/types.js"
 import type { OHLCV, AssetType } from "../src/engine/types.js"
-import type { Prisma } from "@prisma/client"
+import type { Prisma, Platform } from "@prisma/client"
 
 const EXIT_THRESHOLD = 0.03    // 3% — zone is "closed"
 /** Bars searched for a cross: the newest, plus one a previous run may have missed. */
@@ -192,6 +192,11 @@ export async function runScan(markets?: Market[]): Promise<ScanRunResult> {
   const insufficientData = new Set<string>()
   const deactivated = new Set<string>()
 
+  const tally = (outcome: "sent" | "deactivated", to: { platform: Platform; user_id: string }) => {
+    if (outcome === "sent") notified++
+    else deactivated.add(`${to.platform}:${maskRecipient(to.user_id)}`)
+  }
+
   await Promise.allSettled(alerts.map(async alert => {
     const { watchlist } = alert
     const fastPeriod = alert.fast_period
@@ -264,92 +269,82 @@ export async function runScan(markets?: Market[]): Promise<ScanRunResult> {
             userId: watchlist.user_id, platform: watchlist.platform,
             symbol: normalizedSymbol, signalDate: new Date(crossBar.date), signal,
           }
-          const claimed = await claimNotification(key)
+          let strongDeath = null as Awaited<ReturnType<typeof evaluateStrongDeath>>
+          const outcome = await sendOnce(key, async () => {
+            const crossLabel = signal === "golden_cross" ? "黃金交叉" : "死亡交叉"
+            const emoji      = signal === "golden_cross" ? "🟢" : "🔴"
+            const confLabel  = confidence === "high" ? " 高信心度" : ""
+            const arrow      = signal === "golden_cross" ? "↑" : "↓"
 
-          if (claimed) {
-            let sent = false
-            try {
-              const crossLabel = signal === "golden_cross" ? "黃金交叉" : "死亡交叉"
-              const emoji      = signal === "golden_cross" ? "🟢" : "🔴"
-              const confLabel  = confidence === "high" ? " 高信心度" : ""
-              const arrow      = signal === "golden_cross" ? "↑" : "↓"
-
-              // Use pre-fetched Fear & Greed (already cached)
-              let sentiment: SentimentResult | undefined
-              if (fearGreed && assetType === "crypto" && (signal === "golden_cross" || signal === "death_cross")) {
-                sentiment = scoreFearGreed(fearGreed, signal)
-              }
-
-              const market = getMarket(assetType, normalizedSymbol)
-
-              // Strong-death evaluation and the earnings lookup run concurrently
-              // with the AI insight call, so neither adds latency to the push.
-              const [insight, strongDeath, earnings] = await Promise.all([
-                notifyInsight(chartData, signal, fastPeriod, slowPeriod, sentiment),
-                signal === "death_cross"
-                  ? evaluateStrongDeath(normalizedSymbol, assetType, slowPeriod, market, crossBar.date)
-                  : Promise.resolve(null),
-                // fetchNextEarnings already never throws; the catch is here so a
-                // future change to it can never take the whole notification down.
-                market === "us"
-                  ? fetchNextEarnings(normalizedSymbol).catch(() => null)
-                  : Promise.resolve(null),
-              ])
-              const earnLine = earnings ? earningsLine(earnings, usEasternDate()) : null
-              const strongLine = strongDeath ? formatStrongDeathLine(strongDeath) : null
-
-              // RSI + MACD summary line
-              const rsiStr  = rsi != null      ? `RSI ${rsi.toFixed(1)}` : null
-              const macdStr = macdHist != null ? `MACD柱 ${fmtMacd(macdHist)}` : null
-              const indLine = [rsiStr, macdStr].filter(Boolean).join(" · ")
-
-              // Sentiment line (crypto only)
-              const sentLine = sentiment
-                ? `情緒 ${sentiment.score === 1 ? "📈 正面" : sentiment.score === -1 ? "📉 負面" : "➖ 中性"} · ${sentiment.summary}`
-                : null
-
-              const msg = [
-                `${emoji} ${watchlist.label ?? watchlist.symbol} ${crossLabel}${confLabel}`,
-                crossIsLate ? `⏱ 交叉發生於 ${crossBar.date} 收盤（前次掃描未取得該日資料，補送）` : null,
-                strongLine,
-                `MA${fastPeriod} ${maFastLast.toFixed(2)} ${arrow} MA${slowPeriod} ${maSlowLast.toFixed(2)} · 收盤 ${fmtPrice(latest.close)}`,
-                indLine,
-                sentLine,
-                crossActionLine(signal, fastPeriod, slowPeriod, maFastLast, maSlowLast),
-                earnLine,
-                insight,
-              ].filter(Boolean).join("\n") + deepLink(normalizedSymbol)
-
-              if (await deliver(watchlist.platform, watchlist.user_id, msg) === "sent") { sent = true; notified++ }
-              else { deactivated.add(`${watchlist.platform}:${maskRecipient(watchlist.user_id)}`); await releaseNotification(key) }
-
-              await recordSignal({
-                symbol:      normalizedSymbol,
-                asset_type:  assetType,
-                signal,
-                // The cross bar's own date, close and MAs: outcomes are measured
-                // forward from signal_date, so a late-detected cross must not be
-                // recorded as if it happened on the bar it was noticed on.
-                signal_date: new Date(crossBar.date),
-                close_price: crossBar.close,
-                ma25:        maFast[crossIndex!] as number,
-                ma60:        maSlow[crossIndex!] as number,
-                confidence,
-                // Persisted at signal time so live precision per confirmation
-                // tier can later be measured against the backtest claim.
-                strong_passed:     strongDeath?.passed,
-                strong_applicable: strongDeath?.applicable,
-              })
-
-              console.log(`  ✓ ${normalizedSymbol} → ${signal}${strongDeath ? ` (死叉確認 ${strongDeath.passed}/${FACTOR_COUNT}${strongDeath.isStrong ? " ⚡強確認" : ""})` : ""}`)
-            } catch (err) {
-              // Hand the claim back so a re-run can retry rather than the
-              // notification being lost to a transient push failure — but only
-              // if it was NOT delivered. Once the user has the message, the
-              // claim is the only thing stopping a re-run from sending it again.
-              if (!sent) await releaseNotification(key)
-              throw err
+            // Use pre-fetched Fear & Greed (already cached)
+            let sentiment: SentimentResult | undefined
+            if (fearGreed && assetType === "crypto" && (signal === "golden_cross" || signal === "death_cross")) {
+              sentiment = scoreFearGreed(fearGreed, signal)
             }
+
+            const market = getMarket(assetType, normalizedSymbol)
+
+            // Strong-death evaluation and the earnings lookup run concurrently
+            // with the AI insight call, so neither adds latency to the push.
+            const [insight, strength, earnings] = await Promise.all([
+              notifyInsight(chartData, signal, fastPeriod, slowPeriod, sentiment),
+              signal === "death_cross"
+                ? evaluateStrongDeath(normalizedSymbol, assetType, slowPeriod, market, crossBar.date)
+                : Promise.resolve(null),
+              // fetchNextEarnings already never throws; the catch is here so a
+              // future change to it can never take the whole notification down.
+              market === "us"
+                ? fetchNextEarnings(normalizedSymbol).catch(() => null)
+                : Promise.resolve(null),
+            ])
+            strongDeath = strength
+            const earnLine = earnings ? earningsLine(earnings, usEasternDate()) : null
+            const strongLine = strongDeath ? formatStrongDeathLine(strongDeath) : null
+
+            // RSI + MACD summary line
+            const rsiStr  = rsi != null      ? `RSI ${rsi.toFixed(1)}` : null
+            const macdStr = macdHist != null ? `MACD柱 ${fmtMacd(macdHist)}` : null
+            const indLine = [rsiStr, macdStr].filter(Boolean).join(" · ")
+
+            // Sentiment line (crypto only)
+            const sentLine = sentiment
+              ? `情緒 ${sentiment.score === 1 ? "📈 正面" : sentiment.score === -1 ? "📉 負面" : "➖ 中性"} · ${sentiment.summary}`
+              : null
+
+            return [
+              `${emoji} ${watchlist.label ?? watchlist.symbol} ${crossLabel}${confLabel}`,
+              crossIsLate ? `⏱ 交叉發生於 ${crossBar.date} 收盤（補送）` : null,
+              strongLine,
+              `MA${fastPeriod} ${maFastLast.toFixed(2)} ${arrow} MA${slowPeriod} ${maSlowLast.toFixed(2)} · 收盤 ${fmtPrice(latest.close)}`,
+              indLine,
+              sentLine,
+              crossActionLine(signal, fastPeriod, slowPeriod, maFastLast, maSlowLast),
+              earnLine,
+              insight,
+            ].filter(Boolean).join("\n") + deepLink(normalizedSymbol)
+          })
+
+          if (outcome !== "skipped") {
+            tally(outcome, watchlist)
+            await recordSignal({
+              symbol:      normalizedSymbol,
+              asset_type:  assetType,
+              signal,
+              // The cross bar's own date, close and MAs: outcomes are measured
+              // forward from signal_date, so a late-detected cross must not be
+              // recorded as if it happened on the bar it was noticed on.
+              signal_date: new Date(crossBar.date),
+              close_price: crossBar.close,
+              ma25:        maFast[crossIndex!] as number,
+              ma60:        maSlow[crossIndex!] as number,
+              confidence,
+              // Persisted at signal time so live precision per confirmation
+              // tier can later be measured against the backtest claim.
+              strong_passed:     strongDeath?.passed,
+              strong_applicable: strongDeath?.applicable,
+            })
+
+            console.log(`  ✓ ${normalizedSymbol} → ${signal}${strongDeath ? ` (死叉確認 ${strongDeath.passed}/${FACTOR_COUNT}${strongDeath.isStrong ? " ⚡強確認" : ""})` : ""}`)
           }
         }
       }
@@ -373,45 +368,39 @@ export async function runScan(markets?: Market[]): Promise<ScanRunResult> {
               signal: "proximity_golden" as const,
             }
 
-            if (await claimNotification(proxKey)) {
-              let sent = false
-              try {
-                const entryLow  = (maFastLast * 0.99).toLocaleString(undefined, { maximumFractionDigits: 2 })
-                const entryHigh = (maFastLast * 1.01).toLocaleString(undefined, { maximumFractionDigits: 2 })
-                const stopLine  = maSlowLast.toLocaleString(undefined, { maximumFractionDigits: 2 })
-                const insight   = await notifyInsight(chartData, "proximity_golden", fastPeriod, slowPeriod)
+            const outcome = await sendOnce(proxKey, async () => {
+              const entryLow  = (maFastLast * 0.99).toLocaleString(undefined, { maximumFractionDigits: 2 })
+              const entryHigh = (maFastLast * 1.01).toLocaleString(undefined, { maximumFractionDigits: 2 })
+              const stopLine  = maSlowLast.toLocaleString(undefined, { maximumFractionDigits: 2 })
+              const insight   = await notifyInsight(chartData, "proximity_golden", fastPeriod, slowPeriod)
 
-                const proxRsi  = rsi != null      ? `RSI ${rsi.toFixed(1)}` : null
-                const proxMacd = macdHist != null ? `MACD柱 ${fmtMacd(macdHist)}` : null
-                const proxInd  = [proxRsi, proxMacd].filter(Boolean).join(" · ")
+              const proxRsi  = rsi != null      ? `RSI ${rsi.toFixed(1)}` : null
+              const proxMacd = macdHist != null ? `MACD柱 ${fmtMacd(macdHist)}` : null
+              const proxInd  = [proxRsi, proxMacd].filter(Boolean).join(" · ")
 
-                const proximityMsg = [
-                  `📍 ${watchlist.label ?? watchlist.symbol} 接近 MA${fastPeriod} 進場區`,
-                  `距 MA${fastPeriod} 僅 ${(priceDist * 100).toFixed(2)}% · 收盤 ${fmtPrice(latest.close)}`,
-                  proxInd,
-                  `進場區 ${entryLow}–${entryHigh}，跌破 ${stopLine} 停損`,
-                  insight,
-                ].filter(Boolean).join("\n") + deepLink(normalizedSymbol)
+              return [
+                `📍 ${watchlist.label ?? watchlist.symbol} 接近 MA${fastPeriod} 進場區`,
+                `距 MA${fastPeriod} 僅 ${(priceDist * 100).toFixed(2)}% · 收盤 ${fmtPrice(latest.close)}`,
+                proxInd,
+                `進場區 ${entryLow}–${entryHigh}，跌破 ${stopLine} 停損`,
+                insight,
+              ].filter(Boolean).join("\n") + deepLink(normalizedSymbol)
+            })
 
-                if (await deliver(watchlist.platform, watchlist.user_id, proximityMsg) === "sent") { sent = true; notified++ }
-                else { deactivated.add(`${watchlist.platform}:${maskRecipient(watchlist.user_id)}`); await releaseNotification(proxKey) }
+            if (outcome !== "skipped") {
+              tally(outcome, watchlist)
+              await recordSignal({
+                symbol:      normalizedSymbol,
+                asset_type:  assetType,
+                signal:      "proximity_golden",
+                signal_date: new Date(latest.date),
+                close_price: latest.close,
+                ma25:        maFastLast,
+                ma60:        maSlowLast,
+                confidence,
+              })
 
-                await recordSignal({
-                  symbol:      normalizedSymbol,
-                  asset_type:  assetType,
-                  signal:      "proximity_golden",
-                  signal_date: new Date(latest.date),
-                  close_price: latest.close,
-                  ma25:        maFastLast,
-                  ma60:        maSlowLast,
-                  confidence,
-                })
-
-                console.log(`  ✓ ${normalizedSymbol} → proximity_golden`)
-              } catch (err) {
-                if (!sent) await releaseNotification(proxKey)
-                throw err
-              }
+              console.log(`  ✓ ${normalizedSymbol} → proximity_golden`)
             }
           }
 
@@ -438,30 +427,23 @@ export async function runScan(markets?: Market[]): Promise<ScanRunResult> {
                 signal: "proximity_exit" as const,
               }
 
-              if (await claimNotification(exitKey)) {
-                let sent = false
-                try {
-                  const exitMsg = `🔔 ${watchlist.label ?? watchlist.symbol} 已離開進場區\n收盤 ${fmtPrice(latest.close)}，距 MA${fastPeriod} ${(priceDist * 100).toFixed(2)}%，進場窗口已關閉。` + deepLink(normalizedSymbol)
+              const outcome = await sendOnce(exitKey, () =>
+                `🔔 ${watchlist.label ?? watchlist.symbol} 已離開進場區\n收盤 ${fmtPrice(latest.close)}，距 MA${fastPeriod} ${(priceDist * 100).toFixed(2)}%，進場窗口已關閉。` + deepLink(normalizedSymbol))
 
-                  if (await deliver(watchlist.platform, watchlist.user_id, exitMsg) === "sent") { sent = true; notified++ }
-                  else { deactivated.add(`${watchlist.platform}:${maskRecipient(watchlist.user_id)}`); await releaseNotification(exitKey) }
+              if (outcome !== "skipped") {
+                tally(outcome, watchlist)
+                await recordSignal({
+                  symbol:      normalizedSymbol,
+                  asset_type:  assetType,
+                  signal:      "proximity_exit",
+                  signal_date: new Date(latest.date),
+                  close_price: latest.close,
+                  ma25:        maFastLast,
+                  ma60:        maSlowLast,
+                  confidence,
+                })
 
-                  await recordSignal({
-                    symbol:      normalizedSymbol,
-                    asset_type:  assetType,
-                    signal:      "proximity_exit",
-                    signal_date: new Date(latest.date),
-                    close_price: latest.close,
-                    ma25:        maFastLast,
-                    ma60:        maSlowLast,
-                    confidence,
-                  })
-
-                  console.log(`  ✓ ${normalizedSymbol} → proximity_exit`)
-                } catch (err) {
-                  if (!sent) await releaseNotification(exitKey)
-                  throw err
-                }
+                console.log(`  ✓ ${normalizedSymbol} → proximity_exit`)
               }
             }
           }

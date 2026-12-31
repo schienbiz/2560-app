@@ -52,6 +52,29 @@ export class PushError extends Error {
   }
 }
 
+/**
+ * The request went out and no usable answer came back: the message may or may
+ * not have arrived. Everything else a push throws means it certainly did not.
+ */
+export class UncertainDeliveryError extends Error {
+  constructor(message: string, readonly platform: Platform, options?: ErrorOptions) {
+    super(message, options)
+    this.name = "UncertainDeliveryError"
+  }
+}
+
+/** Failures that happen before a connection exists, so nothing was sent. */
+const NEVER_CONNECTED = new Set([
+  "ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT",
+])
+
+export function neverConnected(err: unknown): boolean {
+  const cause = (err as { cause?: { code?: string; errors?: { code?: string }[] } } | null)?.cause
+  // Several addresses tried → an AggregateError: every one must have failed early.
+  const codes = cause?.errors?.length ? cause.errors.map(e => e.code) : [cause?.code]
+  return codes.every(c => c !== undefined && NEVER_CONNECTED.has(c))
+}
+
 /** LINE user id: "U" + 32 hex. Telegram chat id: digits (negative for groups). */
 export function isAddressable(platform: Platform, userId: string): boolean {
   return platform === "line"
