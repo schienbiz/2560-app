@@ -132,6 +132,17 @@ describe("sendOnce", () => {
     expect(await run(sendOnce(key("telegram"), compose), CLAIM_LEASE_MS + 1_000)).toBe("sent")
   })
 
+  it("…nor at the end of a second sender's lease, which ends where the waiting does", async () => {
+    const start = Date.now()
+    await claimNotification(key("telegram"))
+    const real = globalThis.setTimeout
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms = 0) => real(fn, ms > 1 ? ms - 1 : ms)) as never)
+    const waiting = sendOnce(key("telegram"), compose)
+    await vi.advanceTimersByTimeAsync(CLAIM_LEASE_MS - 1)
+    row().pending_since = new Date(start + CLAIM_LEASE_MS + 1)      // taken over, and that run dies too
+    expect(await run(waiting, CLAIM_LEASE_MS + 1_000)).toBe("sent")
+  })
+
   it("does not wait for ever on a claim that keeps changing hands", async () => {
     await claimNotification(key("telegram"))
     const waiting = sendOnce(key("telegram"), compose)

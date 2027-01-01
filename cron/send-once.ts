@@ -24,8 +24,11 @@ export const MAYBE_DUPLICATE = "🔁 上次送出後沒收到平台回應，補�
 /** LINE honours a key for 24h. An hour is kept in hand for clock differences. */
 const LINE_KEY_VALID_MS = 23 * 3600_000
 
-/** Longest a run waits for other senders: one dead holder, then one dead taker. */
-const MAX_WAIT_MS = 2 * CLAIM_LEASE_MS
+/**
+ * Longest a run waits for other senders: one dead holder, then one dead taker. The
+ * spare second keeps the limit from landing on the moment the second lease ends.
+ */
+const MAX_WAIT_MS = 2 * CLAIM_LEASE_MS + 1_000
 
 /** Same notification → same UUID, on any instance and after any restart. */
 export function retryKeyFor(...parts: string[]): string {
