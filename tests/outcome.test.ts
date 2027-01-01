@@ -11,7 +11,7 @@ vi.mock("../src/db.js", () => ({
   db: {
     signalHistory: {
       findMany: (...args: unknown[]) => findManySignals(...args),
-      update: (...args: unknown[]) => updateSignal(...args),
+      updateMany: async (...args: unknown[]) => (await updateSignal(...args)) ?? { count: 1 },
     },
     ohlcvCache: {
       findMany: (...args: unknown[]) => findManyOhlcv(...args),
@@ -338,6 +338,41 @@ describe("runOutcome — stored results are corrected from fresh prices", () => 
   it("a shorter download never erases a stored result", async () => {
     await run(pypl, { PYPL: pyplBars.slice(0, 3), SPY: flat })
     expect(updateSignal).not.toHaveBeenCalled()
+  })
+
+  it("the index has no bar for the signal day → a stored benchmark is not overruled", async () => {
+    const spy = bars([["2026-11-05", 650], ["2026-11-11", 700], ["2026-11-18", 700], ["2026-12-02", 714]])
+    await run({ ...pypl, outcome_20d: (58.99 / 60.2 - 1) * 100 }, { PYPL: pyplBars, SPY: spy })
+    expect(updateSignal).not.toHaveBeenCalled()
+  })
+
+  it("two runs at once: the one whose download failed cannot undo the other's correction", async () => {
+    const stored: Record<string, unknown> = { ...pypl, outcome_5d: 9, outcome_20d: null }
+    findManySignals.mockImplementation(async () => [{ ...stored }])
+    updateSignal.mockImplementation(async ({ where, data }: { where: { outcome_computed_at: Date | null }; data: object }) => {
+      if (+(stored.outcome_computed_at as Date) !== +where.outcome_computed_at!) return { count: 0 }
+      Object.assign(stored, data); return { count: 1 }
+    })
+    const cache = pyplBars.map(b => ({ ...b, date: D(b.date), close: b.close * 1.1 }))
+    findManyOhlcv.mockImplementation(async () => { await new Promise(r => setTimeout(r, 30)); return cache })
+    let n = 0
+    indexFetch.mockImplementation(async (s: string) => {
+      if (s === "PYPL") { if (++n === 2) throw new Error("throttled"); return pyplBars }
+      return flat
+    })
+    const results = await Promise.all([runOutcome(), runOutcome()])
+    expect(stored.outcome_5d).toBeCloseTo(1)
+    expect(stored.outcome_20d).toBeCloseTo(-2.01, 2)
+    expect(results.map(r => r.corrected).sort()).toEqual([0, 1])
+    expect(results.map(r => r.failed)).toEqual([0, 0])
+  })
+
+  it("a correction another run got to first is not counted", async () => {
+    findManySignals.mockResolvedValue([pypl]); findManyOhlcv.mockResolvedValue([])
+    updateSignal.mockReset(); updateSignal.mockResolvedValue({ count: 0 })
+    indexFetch.mockImplementation(async (s: string) => s === "PYPL" ? pyplBars : flat)
+    expect(await runOutcome()).toMatchObject({ corrected: 0, failed: 0 })
+    expect(updateSignal).toHaveBeenCalledTimes(1)
   })
 
   it("benchmarks are corrected the same way", async () => {

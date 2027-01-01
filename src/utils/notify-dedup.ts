@@ -47,10 +47,16 @@ function isUniqueViolation(err: unknown): boolean {
  */
 export const CLAIM_LEASE_MS = 30_000
 
-export type Claim =
+/**
+ * `since` is the pending_since this claim wrote, and so the proof of holding it:
+ * a takeover writes a new one. A sender that stalled past its lease must not
+ * release or reopen what now belongs to the run that took over.
+ */
+export type Claim = { since: Date } & (
   | { kind: "new" }
   /** An earlier attempt began at `firstTriedAt` and nobody knows how it ended. */
   | { kind: "retry"; firstTriedAt: Date }
+)
 
 const uniqueKey = (key: NotificationKey) => ({
   user_id:     key.userId,
@@ -78,24 +84,27 @@ export async function notificationState(key: NotificationKey): Promise<"open" | 
  * The takeover is one conditional UPDATE, so two runs cannot both win it.
  */
 export async function claimNotification(key: NotificationKey): Promise<Claim | null> {
+  const created = new Date()
   try {
-    await db.signalNotification.create({ data: { ...uniqueKey(key), pending_since: new Date() } })
-    return { kind: "new" }
+    await db.signalNotification.create({ data: { ...uniqueKey(key), pending_since: created } })
+    return { kind: "new", since: created }
   } catch (err) {
     if (!isUniqueViolation(err)) throw err
   }
+  const since = new Date()
   const taken = await db.signalNotification.updateMany({
-    where: { ...uniqueKey(key), pending_since: { lte: new Date(Date.now() - CLAIM_LEASE_MS) } },
-    data:  { pending_since: new Date() },
+    where: { ...uniqueKey(key), pending_since: { lte: new Date(since.getTime() - CLAIM_LEASE_MS) } },
+    data:  { pending_since: since },
   })
   if (taken.count === 0) return null
   const row = await db.signalNotification.findFirst({ where: uniqueKey(key), select: { sent_at: true } })
-  return { kind: "retry", firstTriedAt: row?.sent_at ?? new Date(0) }
+  return { kind: "retry", since, firstTriedAt: row?.sent_at ?? new Date(0) }
 }
 
 /**
  * The platform accepted it. Tried three times: if this write is lost the alert
- * goes out again. Never throws, because the user already has the message.
+ * goes out again. Never throws, because the user already has the message. For the
+ * same reason it needs no proof of holding the claim: delivered is delivered.
  */
 export async function confirmNotification(key: NotificationKey): Promise<void> {
   for (let attempt = 1; ; attempt++) {
@@ -110,8 +119,8 @@ export async function confirmNotification(key: NotificationKey): Promise<void> {
 }
 
 /** No answer from the platform: open the claim to the very next run. Never throws. */
-export async function markUnconfirmed(key: NotificationKey): Promise<void> {
-  await db.signalNotification.updateMany({ where: uniqueKey(key), data: { pending_since: new Date(0) } })
+export async function markUnconfirmed(key: NotificationKey, claim: Claim): Promise<void> {
+  await db.signalNotification.updateMany({ where: { ...uniqueKey(key), pending_since: claim.since }, data: { pending_since: new Date(0) } })
     .catch(err => console.error("  ⚠ could not mark a send as unconfirmed; its claim will expire instead:", err))
 }
 
@@ -119,7 +128,7 @@ export async function markUnconfirmed(key: NotificationKey): Promise<void> {
  * Give the claim back after a send that certainly did not happen.
  * Never throws: if this fails the claim simply expires, and the next run retries.
  */
-export async function releaseNotification(key: NotificationKey): Promise<void> {
-  await db.signalNotification.deleteMany({ where: uniqueKey(key) })
+export async function releaseNotification(key: NotificationKey, claim: Claim): Promise<void> {
+  await db.signalNotification.deleteMany({ where: { ...uniqueKey(key), pending_since: claim.since } })
     .catch(err => console.error("  ⚠ could not release notification claim:", err))
 }

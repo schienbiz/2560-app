@@ -22,8 +22,15 @@ import type { OHLCV, AssetType } from "./engine/types.js"
  *   20:30  US, summer time                   scan-us 22:07
  *   21:30  US, winter time                   scan-us 22:07
  *   08:30  Hong Kong (no scan; charts only)
+ *
+ * And once more two minutes before each scan: if the source was late with the day,
+ * a chart opened after the close cached a series ending yesterday, and the scan
+ * must ask again rather than be served it.
+ *   06:05  before scan-tw        22:05  before scan-us
  */
-export const SETTLE_TIMES_UTC: ReadonlyArray<readonly [number, number]> = [[6, 0], [8, 30], [20, 30], [21, 30]]
+export const SETTLE_TIMES_UTC: ReadonlyArray<readonly [number, number]> = [
+  [6, 0], [6, 5], [8, 30], [20, 30], [21, 30], [22, 5],
+]
 
 /**
  * Is the cached series stale?
