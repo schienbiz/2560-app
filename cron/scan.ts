@@ -17,6 +17,7 @@ import { computeMA, scoreSignal, hasSufficientBars, formatStrongDeathLine, FACTO
 import { getOrFetchOHLCV, fetchDaysFor } from "../src/utils/ohlcv.js"
 import { dropClosedDays } from "../src/utils/closed-days.js"
 import { sendOnce } from "./send-once.js"
+import type { NotificationKey } from "../src/utils/notify-dedup.js"
 import { evaluateStrongDeath, getMarket } from "../src/utils/strong-death.js"
 import type { MarketBucket } from "../src/utils/strong-death.js"
 import { notifyInsight } from "../src/services/ai.js"
@@ -55,6 +56,40 @@ export { getMarket }
  */
 async function recordSignal(row: Prisma.SignalHistoryCreateManyInput): Promise<void> {
   await db.signalHistory.createMany({ data: [row], skipDuplicates: true })
+}
+
+/**
+ * sendOnce, plus the signal_history row that outcomes are measured from.
+ *
+ * The row is written before the push. Written only afterwards, a run killed in
+ * between left a delivered alert with no row, and no later run would add it: the
+ * notification is settled by then. The row says the signal happened, not that
+ * anyone was told, so it stays true if the push fails.
+ *
+ * A failed write never holds the alert back; it is tried again after the push,
+ * and only a second failure is reported.
+ */
+async function sendAndRecord(
+  key: NotificationKey,
+  compose: () => Promise<string> | string,
+  row: () => Prisma.SignalHistoryCreateManyInput,
+  /** Called as soon as the outcome is known, before anything else can throw. */
+  tally: (outcome: "sent" | "deactivated") => void,
+): Promise<Awaited<ReturnType<typeof sendOnce>>> {
+  let recorded = false
+  const outcome = await sendOnce(key, async () => {
+    const message = await compose()
+    recorded = await recordSignal(row()).then(() => true, err => {
+      console.warn(`  ⚠ ${key.symbol} ${key.signal}: history not written yet:`, (err as Error).message)
+      return false
+    })
+    return message
+  })
+  if (outcome !== "skipped") {
+    tally(outcome)
+    if (!recorded) await recordSignal(row())
+  }
+  return outcome
 }
 
 // Smart MACD formatter: large values (BTC) get 0-2 decimals, small (alt) get 4-6
@@ -270,7 +305,7 @@ export async function runScan(markets?: Market[]): Promise<ScanRunResult> {
             symbol: normalizedSymbol, signalDate: new Date(crossBar.date), signal,
           }
           let strongDeath = null as Awaited<ReturnType<typeof evaluateStrongDeath>>
-          const outcome = await sendOnce(key, async () => {
+          const outcome = await sendAndRecord(key, async () => {
             const crossLabel = signal === "golden_cross" ? "黃金交叉" : "死亡交叉"
             const emoji      = signal === "golden_cross" ? "🟢" : "🔴"
             const confLabel  = confidence === "high" ? " 高信心度" : ""
@@ -322,28 +357,25 @@ export async function runScan(markets?: Market[]): Promise<ScanRunResult> {
               earnLine,
               insight,
             ].filter(Boolean).join("\n") + deepLink(normalizedSymbol)
-          })
+          }, () => ({
+            symbol:      normalizedSymbol,
+            asset_type:  assetType,
+            signal,
+            // The cross bar's own date, close and MAs: outcomes are measured
+            // forward from signal_date, so a late-detected cross must not be
+            // recorded as if it happened on the bar it was noticed on.
+            signal_date: new Date(crossBar.date),
+            close_price: crossBar.close,
+            ma25:        maFast[crossIndex!] as number,
+            ma60:        maSlow[crossIndex!] as number,
+            confidence,
+            // Persisted at signal time so live precision per confirmation
+            // tier can later be measured against the backtest claim.
+            strong_passed:     strongDeath?.passed,
+            strong_applicable: strongDeath?.applicable,
+          }), done => tally(done, watchlist))
 
           if (outcome !== "skipped") {
-            tally(outcome, watchlist)
-            await recordSignal({
-              symbol:      normalizedSymbol,
-              asset_type:  assetType,
-              signal,
-              // The cross bar's own date, close and MAs: outcomes are measured
-              // forward from signal_date, so a late-detected cross must not be
-              // recorded as if it happened on the bar it was noticed on.
-              signal_date: new Date(crossBar.date),
-              close_price: crossBar.close,
-              ma25:        maFast[crossIndex!] as number,
-              ma60:        maSlow[crossIndex!] as number,
-              confidence,
-              // Persisted at signal time so live precision per confirmation
-              // tier can later be measured against the backtest claim.
-              strong_passed:     strongDeath?.passed,
-              strong_applicable: strongDeath?.applicable,
-            })
-
             console.log(`  ✓ ${normalizedSymbol} → ${signal}${strongDeath ? ` (死叉確認 ${strongDeath.passed}/${FACTOR_COUNT}${strongDeath.isStrong ? " ⚡強確認" : ""})` : ""}`)
           }
         }
@@ -368,7 +400,7 @@ export async function runScan(markets?: Market[]): Promise<ScanRunResult> {
               signal: "proximity_golden" as const,
             }
 
-            const outcome = await sendOnce(proxKey, async () => {
+            const outcome = await sendAndRecord(proxKey, async () => {
               const entryLow  = (maFastLast * 0.99).toLocaleString(undefined, { maximumFractionDigits: 2 })
               const entryHigh = (maFastLast * 1.01).toLocaleString(undefined, { maximumFractionDigits: 2 })
               const stopLine  = maSlowLast.toLocaleString(undefined, { maximumFractionDigits: 2 })
@@ -385,21 +417,18 @@ export async function runScan(markets?: Market[]): Promise<ScanRunResult> {
                 `進場區 ${entryLow}–${entryHigh}，跌破 ${stopLine} 停損`,
                 insight,
               ].filter(Boolean).join("\n") + deepLink(normalizedSymbol)
-            })
+            }, () => ({
+              symbol:      normalizedSymbol,
+              asset_type:  assetType,
+              signal:      "proximity_golden",
+              signal_date: new Date(latest.date),
+              close_price: latest.close,
+              ma25:        maFastLast,
+              ma60:        maSlowLast,
+              confidence,
+            }), done => tally(done, watchlist))
 
             if (outcome !== "skipped") {
-              tally(outcome, watchlist)
-              await recordSignal({
-                symbol:      normalizedSymbol,
-                asset_type:  assetType,
-                signal:      "proximity_golden",
-                signal_date: new Date(latest.date),
-                close_price: latest.close,
-                ma25:        maFastLast,
-                ma60:        maSlowLast,
-                confidence,
-              })
-
               console.log(`  ✓ ${normalizedSymbol} → proximity_golden`)
             }
           }
@@ -427,22 +456,19 @@ export async function runScan(markets?: Market[]): Promise<ScanRunResult> {
                 signal: "proximity_exit" as const,
               }
 
-              const outcome = await sendOnce(exitKey, () =>
-                `🔔 ${watchlist.label ?? watchlist.symbol} 已離開進場區\n收盤 ${fmtPrice(latest.close)}，距 MA${fastPeriod} ${(priceDist * 100).toFixed(2)}%，進場窗口已關閉。` + deepLink(normalizedSymbol))
+              const outcome = await sendAndRecord(exitKey, () =>
+                `🔔 ${watchlist.label ?? watchlist.symbol} 已離開進場區\n收盤 ${fmtPrice(latest.close)}，距 MA${fastPeriod} ${(priceDist * 100).toFixed(2)}%，進場窗口已關閉。` + deepLink(normalizedSymbol), () => ({
+                symbol:      normalizedSymbol,
+                asset_type:  assetType,
+                signal:      "proximity_exit",
+                signal_date: new Date(latest.date),
+                close_price: latest.close,
+                ma25:        maFastLast,
+                ma60:        maSlowLast,
+                confidence,
+              }), done => tally(done, watchlist))
 
               if (outcome !== "skipped") {
-                tally(outcome, watchlist)
-                await recordSignal({
-                  symbol:      normalizedSymbol,
-                  asset_type:  assetType,
-                  signal:      "proximity_exit",
-                  signal_date: new Date(latest.date),
-                  close_price: latest.close,
-                  ma25:        maFastLast,
-                  ma60:        maSlowLast,
-                  confidence,
-                })
-
                 console.log(`  ✓ ${normalizedSymbol} → proximity_exit`)
               }
             }

@@ -15,7 +15,7 @@ vi.mock("../src/db.js", () => ({
       findMany: (...a: unknown[]) => cacheRows(...a),
       upsert: () => ({}), createMany: async () => ({ count: 0 }),
     },
-    signalHistory: { findMany: (...a: unknown[]) => signalRows(...a), update: (...a: unknown[]) => signalUpdate(...a) },
+    signalHistory: { findMany: (...a: unknown[]) => signalRows(...a), updateMany: async (...a: unknown[]) => (await signalUpdate(...a)) ?? { count: 1 } },
     $transaction: async () => [],
   },
 }))

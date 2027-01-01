@@ -1,5 +1,28 @@
 # Changelog
 
+## [Unreleased] — gaps left by the three fixes below
+
+### Fixed
+
+- **A retry no longer skips an alert it was waiting to send.** A run that finds another sender's claim
+  waits for it to expire. Node can wake a moment early, and that one look read "still being sent": in
+  a real-clock test 268 of 2,000 such alerts were dropped. It now asks again until the claim is settled,
+  free, or a minute has passed.
+- **A stalled sender can no longer undo someone else's delivery.** Once its claim has been taken over, it
+  cannot delete or reopen it, which would have sent the alert again.
+- **A run killed right after a push no longer loses the signal's history row.** The row is written
+  first. If that fails the alert still goes out and the write is tried again.
+- **A source that is late with the day no longer hides it from the scan.** Prices cached between the
+  close and the scan also expire at 06:05 and 22:05 UTC, two minutes before the scans.
+- **A download without the index's price on the signal day no longer replaces a stored benchmark.** The
+  symbol's own result already had this check.
+- **Two outcome runs at once: the one that could not download no longer puts old values back.** A row is
+  written only if nobody wrote it since it was read.
+
+### Changed
+
+- A history row now means the signal happened, not that the push succeeded.
+
 ## [Unreleased] — 5/10/20-day results are corrected, not frozen
 
 ### Fixed

@@ -172,7 +172,10 @@ export async function runOutcome(): Promise<OutcomeRunResult> {
           : { d5: null, d10: null, d20: null }
 
         const symTrusted = fresh.has(entry.symbol) && dayClose !== null
-        const idxTrusted = fresh.has(idx.symbol)
+        // The index trades whenever the symbol does, so no bar that day is a hole in
+        // the download. benchmarkBase then starts from a later day: fine for an empty
+        // field, not for replacing one measured from the right day.
+        const idxTrusted = fresh.has(idx.symbol) && closeOnSignalDay(idxRows, signalDate) !== null
         const merged = {
           outcome_5d:    settleOutcome(entry.outcome_5d,    sym.d5,    symTrusted),
           outcome_10d:   settleOutcome(entry.outcome_10d,   sym.d10,   symTrusted),
@@ -184,10 +187,13 @@ export async function runOutcome(): Promise<OutcomeRunResult> {
         const changes = (Object.keys(merged) as (keyof typeof merged)[]).filter(k => merged[k] !== entry[k])
         if (changes.length === 0 && entry.outcome_computed_at) return
 
-        await db.signalHistory.update({
-          where: { id: entry.id },
+        // Only if nobody wrote the row since it was read. Both instances can run this
+        // job at once, and one that could not download would put back old values.
+        const { count } = await db.signalHistory.updateMany({
+          where: { id: entry.id, outcome_computed_at: entry.outcome_computed_at },
           data: { ...merged, outcome_computed_at: new Date() },
         })
+        if (count === 0) { console.log(`  = ${entry.symbol} ${entry.id}: already written by another run`); return }
         for (const k of changes) {
           if (entry[k] === null) continue
           corrected++

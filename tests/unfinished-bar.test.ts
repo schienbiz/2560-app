@@ -27,6 +27,8 @@ vi.mock("../src/db.js", () => ({
 
 import { isUnfinishedBar, normalizeYahooBars, YahooFinanceAdapter, type YahooChartMeta } from "../src/adapters/yahoo.js"
 import { isCacheStale } from "../src/cache.js"
+// @ts-expect-error plain JS module, no types
+import { CRON_SLOTS } from "../cf-worker/cron.js"
 import { getOrFetchOHLCV, clearOhlcvMemo } from "../src/utils/ohlcv.js"
 
 const at = (iso: string) => Date.parse(iso)
@@ -134,12 +136,18 @@ describe("a stock on its first day of trading", () => {
 describe("isCacheStale — each market's close ends a past-day series", () => {
   const bar = new Date("2026-07-07T00:00:00Z")
   const stale = (fetched: string, now: string) => isCacheStale(bar, new Date(fetched), "stock", at(now))
-  it.each([["05:59", "06:00"], ["08:29", "08:30"], ["20:29", "20:30"], ["21:29", "21:30"]])("fetched %s → stale at %s", (f, n) => {
+  it.each([["05:59", "06:00"], ["08:29", "08:30"], ["20:29", "20:30"], ["21:29", "21:30"], ["06:04", "06:05"], ["22:04", "22:05"]])("fetched %s → stale at %s", (f, n) => {
     expect(stale(`2026-07-08T${f}:00Z`, `2026-07-08T${n}:00Z`)).toBe(true)
     expect(stale(`2026-07-08T${f}:00Z`, `2026-07-08T${f}:59Z`)).toBe(false)
   })
+  // A source that is late with the day leaves a series ending yesterday. Cached
+  // after the close, it must still not reach the scan.
+  it.each((CRON_SLOTS as { at: string; job: string }[]).filter(s => /^scan-(tw|us)$/.test(s.job)))("$job: nothing fetched before its last minutes is served to it", slot => {
+    const scan = at(`2026-07-08T${slot.at}:00Z`) + 7 * 60_000     // the Worker fires at :07
+    for (let m = 3; m <= 60; m++) expect(isCacheStale(bar, new Date(scan - m * 60_000), "stock", scan)).toBe(true)
+  })
   it("no close in between → still fresh", () => {
-    expect(stale("2026-07-08T21:30:00Z", "2026-07-09T05:59:00Z")).toBe(false)
+    expect(stale("2026-07-08T22:07:00Z", "2026-07-09T05:59:00Z")).toBe(false)
     expect(stale("2026-07-08T08:30:00Z", "2026-07-08T20:29:00Z")).toBe(false)
   })
 })

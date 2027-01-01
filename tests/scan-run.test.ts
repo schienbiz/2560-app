@@ -81,6 +81,7 @@ const closedDayCheck = vi.fn()
 vi.mock("../src/utils/closed-days.js", () => ({ dropClosedDays: (...a: unknown[]) => closedDayCheck(...a) }))
 vi.mock("../src/utils/notify-dedup.js", () => ({
   // send-once.test.ts covers the shortcut and the unknown-result path for real.
+  CLAIM_LEASE_MS:      30_000,
   notificationState:   async () => "open",
   claimNotification:   async (...a: unknown[]) => (await claim(...a)) ? { kind: "new" } : null,
   confirmNotification: (...a: unknown[]) => confirm(...a),
@@ -330,7 +331,7 @@ describe("runScan", () => {
   it("a failure AFTER delivery keeps the claim, so a re-run cannot push it twice", async () => {
     // The push succeeded; recording it did not. Releasing the claim here (as the
     // scan used to) means anyone re-running the red workflow re-sends.
-    historyWrite.mockRejectedValueOnce(new Error("Can't reach database server"))
+    historyWrite.mockRejectedValue(new Error("Can't reach database server"))
     findAlerts.mockResolvedValue([alertFor("u1", "telegram")])
 
     const r = await runScan()
@@ -341,9 +342,26 @@ describe("runScan", () => {
     expect(ledger.size).toBe(1)
 
     // The re-run someone makes after seeing the red run:
+    historyWrite.mockResolvedValue(undefined)
     const again = await runScan()
     expect(again.notified).toBe(0)
     expect(pushTelegram).toHaveBeenCalledTimes(1)
+  })
+
+  it("the history row is written before the push, so a run killed right after it loses nothing", async () => {
+    findAlerts.mockResolvedValue([alertFor("u1", "telegram")])
+    let rowsAtPush = -1
+    pushTelegram.mockImplementation(async () => { rowsAtPush = historyRows.size })
+    await runScan()
+    expect(rowsAtPush).toBe(1)
+  })
+
+  it("a history write that fails once is repeated after the push, and never holds the alert back", async () => {
+    historyWrite.mockRejectedValueOnce(new Error("Can't reach database server"))
+    findAlerts.mockResolvedValue([alertFor("u1", "telegram")])
+    const r = await runScan()
+    expect(r).toMatchObject({ notified: 1, alertFailed: 0 })
+    expect(historyRows.size).toBe(1)
   })
 
   it("notifies EVERY user watching the symbol, not just the first one processed", async () => {
@@ -376,7 +394,6 @@ describe("runScan", () => {
     expect(r.notified).toBe(0)
     expect(pushTelegram).not.toHaveBeenCalled()
     expect(r.deactivated).toEqual([])      // skipped is not the same as unreachable
-    expect(historyRows.size).toBe(0)
   })
 
   it("releases the claim when the push fails, so a re-run can retry", async () => {

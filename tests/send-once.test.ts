@@ -14,7 +14,9 @@ interface Row {
 }
 const rows = new Map<string, Row>()
 let dbDown = 0                       // fail this many settling writes
-type Where = Omit<Row, "sent_at" | "pending_since"> & { pending_since?: { lte: Date } }
+type Where = Omit<Row, "sent_at" | "pending_since"> & { pending_since?: { lte: Date } | Date }
+const held = (r: Row, w: Where) => !w.pending_since || (!!r.pending_since &&
+  (w.pending_since instanceof Date ? +r.pending_since === +w.pending_since : r.pending_since <= w.pending_since.lte))
 const id = (r: Omit<Where, "pending_since">) => [r.user_id, r.platform, r.symbol, r.signal, r.signal_date.toISOString()].join("|")
 
 vi.mock("../src/db.js", () => ({
@@ -28,12 +30,15 @@ vi.mock("../src/db.js", () => ({
         if (data.pending_since === null && dbDown > 0) { dbDown--; throw new Error("db down") }
         const r = rows.get(id(where))
         if (!r) return { count: 0 }
-        if (where.pending_since && !(r.pending_since && r.pending_since <= where.pending_since.lte)) return { count: 0 }
+        if (!held(r, where)) return { count: 0 }
         Object.assign(r, data)
         return { count: 1 }
       },
       findFirst: async ({ where }: { where: Where }) => rows.get(id(where)) ?? null,
-      deleteMany: async ({ where }: { where: Where }) => ({ count: rows.delete(id(where)) ? 1 : 0 }),
+      deleteMany: async ({ where }: { where: Where }) => {
+        const r = rows.get(id(where))
+        return { count: r && held(r, where) && rows.delete(id(where)) ? 1 : 0 }
+      },
     },
     watchlistItem: { findMany: async () => [] },
     watchlist:     { findMany: async () => [] },
@@ -41,7 +46,7 @@ vi.mock("../src/db.js", () => ({
 }))
 
 import { sendOnce, retryKeyFor, MAYBE_DUPLICATE } from "../cron/send-once.js"
-import { claimNotification, confirmNotification, CLAIM_LEASE_MS } from "../src/utils/notify-dedup.js"
+import { claimNotification, confirmNotification, releaseNotification, markUnconfirmed, CLAIM_LEASE_MS } from "../src/utils/notify-dedup.js"
 import type { NotificationKey } from "../src/utils/notify-dedup.js"
 
 const LINE_USER = "U" + "0".repeat(32)
@@ -117,6 +122,45 @@ describe("sendOnce", () => {
     expect(await run(second, CLAIM_LEASE_MS)).toBe("skipped")
     expect(compose).not.toHaveBeenCalled()
     expect(sent).toHaveLength(0)
+  })
+
+  it("a timer that fires a moment early does not turn the wait into a skip", async () => {
+    // Node may wake a timer up to a millisecond before Date.now() gets there.
+    await claimNotification(key("telegram"))
+    const real = globalThis.setTimeout
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms = 0) => real(fn, ms > 1 ? ms - 1 : ms)) as never)
+    expect(await run(sendOnce(key("telegram"), compose), CLAIM_LEASE_MS + 1_000)).toBe("sent")
+  })
+
+  it("…nor at the end of a second sender's lease, which ends where the waiting does", async () => {
+    const start = Date.now()
+    await claimNotification(key("telegram"))
+    const real = globalThis.setTimeout
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => void, ms = 0) => real(fn, ms > 1 ? ms - 1 : ms)) as never)
+    const waiting = sendOnce(key("telegram"), compose)
+    await vi.advanceTimersByTimeAsync(CLAIM_LEASE_MS - 1)
+    row().pending_since = new Date(start + CLAIM_LEASE_MS + 1)      // taken over, and that run dies too
+    expect(await run(waiting, CLAIM_LEASE_MS + 1_000)).toBe("sent")
+  })
+
+  it("does not wait for ever on a claim that keeps changing hands", async () => {
+    await claimNotification(key("telegram"))
+    const waiting = sendOnce(key("telegram"), compose)
+    for (let i = 0; i < 4; i++) { await vi.advanceTimersByTimeAsync(CLAIM_LEASE_MS - 1_000); row().pending_since = new Date() }
+    expect(await run(waiting, 0)).toBe("skipped")
+    expect(sent).toHaveLength(0)
+  })
+
+  it.each(["release", "unconfirmed"])("a stalled sender waking up after a takeover cannot undo the delivery (%s)", async how => {
+    const stalled = await claimNotification(key("telegram"))
+    vi.setSystemTime(Date.now() + CLAIM_LEASE_MS + 1_000)
+    const taker = await claimNotification(key("telegram"))
+    const undo = (c: typeof stalled) => how === "release" ? releaseNotification(key("telegram"), c!) : markUnconfirmed(key("telegram"), c!)
+    await undo(stalled)                                // while the taker is still sending…
+    expect(row().pending_since).toEqual(taker!.since)
+    await confirmNotification(key("telegram"))
+    await undo(stalled)                                // …and after it has delivered
+    expect(row().pending_since).toBeNull()
   })
 
   it("two runs taking over the same dead claim: exactly one sends", async () => {
